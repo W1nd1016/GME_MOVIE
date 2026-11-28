@@ -1,0 +1,7 @@
+data_root: artifacts/movielens
+arrivals_root: artifacts/arrivals/0.5
+holdout_path: artifacts/holdouts/0.4/holdout.json
+base_run: runs/0.4-base
+meta_run_root: runs
+seeds: [123, 456, 789]
+batch_size: 512

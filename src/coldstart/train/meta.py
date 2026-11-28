@@ -29,6 +29,25 @@ def _score_interactions(backbone, features, movie_vectors):
     return logits.reshape(movies, rows)
 
 
+def adapt_one_step(backbone, initial, features, labels, inner_lr, *, training):
+    """Use one mean BCE per movie. Only meta-training needs the gradient graph."""
+    with torch.enable_grad():
+        vector = initial if training else initial.detach().requires_grad_()
+        logits = _score_interactions(backbone, features, vector)
+        losses = F.binary_cross_entropy_with_logits(logits, labels.to(logits), reduction="none")
+        per_movie = losses.mean(dim=1)
+        gradient, = torch.autograd.grad(per_movie.sum(), vector, create_graph=training)
+    with torch.set_grad_enabled(training):
+        adapted = vector - inner_lr * gradient
+    return adapted, logits if training else logits.detach()
+
+
+def positive_user_mean(embedding, features, labels):
+    """Mean of one movie's observed positive-user vectors, or zero for empty history."""
+    users = positive_users(features, labels)
+    return embedding(users).sum(dim=0) / max(1, users.numel())
+
+
 def score_tasks(backbone: BaseDNN, generator: MetaGenerator, tasks: Sequence[MovieTask],
                 inner_lr: float, *, training: bool) -> TaskScores:
     """Build movie vectors using A, then predict B without accessing its labels."""
@@ -42,30 +61,18 @@ def score_tasks(backbone: BaseDNN, generator: MetaGenerator, tasks: Sequence[Mov
 
     with torch.set_grad_enabled(training):
         initial = generator.initial(attributes, backbone.embedding)
-    # Validation still needs the support derivative w.r.t. its temporary movie vector.
-    with torch.enable_grad():
-        support_vector = initial if training else initial.detach().requires_grad_()
-        support_logits = _score_interactions(backbone, support_features, support_vector)
-        losses = F.binary_cross_entropy_with_logits(
-            support_logits, support_labels.to(support_logits), reduction="none"
+        adapted, support_logits = adapt_one_step(
+            backbone, initial, support_features, support_labels, inner_lr, training=training
         )
-        per_movie = losses.mean(dim=1)
-        gradient, = torch.autograd.grad(per_movie.sum(), support_vector, create_graph=training)
-
-    with torch.set_grad_enabled(training):
-        adapted = support_vector - inner_lr * gradient
-        histories = []
-        for task in tasks:
-            users = positive_users(task.support_features, task.support_labels)
-            # Empty histories sum to zero; each distinct positive user has equal weight.
-            histories.append(backbone.embedding(users).sum(dim=0) / max(1, users.numel()))
-        history_means = torch.stack(histories)
+        history_means = torch.stack([
+            positive_user_mean(backbone.embedding, task.support_features, task.support_labels)
+            for task in tasks
+        ])
         calibrated = generator.calibrate(adapted, history_means)
         query_features = torch.stack([task.query_features for task in tasks])
         query_logits = _score_interactions(backbone, query_features, calibrated)
     if not training:
         initial = initial.detach()
-        support_logits = support_logits.detach()
     return TaskScores(initial, adapted, calibrated, history_means, support_logits, query_logits)
 
 
