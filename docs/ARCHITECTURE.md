@@ -2,7 +2,7 @@
 
 本文件描述新 PyTorch 代码的**结构**：模块分工、数据流、接口约定和不变量的测试归属。旧 TF1 代码见 [PROJECT_OVERVIEW.md](../PROJECT_OVERVIEW.md)，阶段与任务编号见 [ROADMAP.md](../ROADMAP.md)。
 
-0.1 和 0.4 提供转换后的数据、物品级留出清单和共用 CTR 底座。0.2 在伪新电影上用 support A 生成适配后的电影向量，交给冻结底座对 query B 评分。0.3 使用 0.5 准备的三轮反馈，在 1127 部测试电影各自获得 0、20、30、40 条交互时，对同一最终集评分。
+0.1 和 0.4 提供转换后的数据、物品级留出清单和共用 CTR 底座。0.2 在伪新电影上用 support A 生成适配后的电影向量，交给冻结底座对 query B 评分。0.3 使用 0.5 准备的三轮反馈，在 1127 部测试电影各自获得 0、20、30、40 条交互时，对同一最终集评分。0.7 读取各训练种子保存的预测，按测点汇总 AUC、按用户 GAUC 和 logloss。
 
 ---
 
@@ -24,7 +24,8 @@
 | `scripts/train_meta.py`、`configs/meta_training.yaml` | 运行元训练、验证和训练预算诊断，保存选中的生成器与校准层权重 | 0.2 | 已实现 |
 | `src/coldstart/eval/warmup.py` | 在每个测点形成测试电影向量，对完整最终集按源行序评分，随后开放下一轮反馈 | 0.3 | 已实现 |
 | `scripts/evaluate_warmup.py`、`configs/test_warmup.yaml` | 核对物品划分、批次清单和两份模型权重的来源，保存各训练种子的四测点 logits | 0.3 | 已实现 |
-| `src/coldstart/eval/` 下的指标模块 | 按测点用 logits 和对应标签计算 AUC、GAUC、logloss，汇总多个种子的结果 | 0.7 | 规划 |
+| `src/coldstart/eval/metrics.py` | 用按行对齐的标签、logits 和用户 ID 计算单个测点的指标及用户覆盖数 | 0.7 | 已实现 |
+| `scripts/report_metrics.py`、`configs/metrics_attribute.yaml` | 核对回放来源与预测行序，按测点汇总一个方法在多个训练种子下的结果 | 0.7 | 已实现 |
 | `src/coldstart/models/generators/` | 扩充 Meta-Embedding、GME-P/G/A、MWUF、CVAR 等基线 | 0.6 | 规划 |
 | `src/coldstart/semantic_id/` | 冻结内容编码、RQ-VAE 训练与语义 ID 分配 | 阶段 1 | 规划 |
 | `src/coldstart/models/calibration.py` | warm-up 校准：早期用户聚合 + scaling / shifting | 阶段 2 | 规划 |
@@ -52,7 +53,8 @@ warm_a/b + holdout.json 中的 test_movies
   └─ warm_1 → warm_2 → warm_3，每轮新增反馈更新适配向量，累计正反馈校准本轮评分向量
 冷初值及三轮评分向量 + final_eval 的交互特征 + 0.4 冻结底座
   └─ evaluate_warmup.py ─▶ runs/0.3-attribute-n85-s<种子>/logits.npz
-四测点 logits + 同源最终集标签 ─▶ 0.7 指标（规划） ─▶ 0.6 基线对比（规划）
+各种子的四测点 logits、回放记录 + 同源最终集的标签与用户 ID
+  └─ report_metrics.py ─▶ runs/<报告ID>/metrics.json ─▶ 0.6 基线对比（规划）
 ```
 
 ## 3. 关键接口与约定
@@ -160,7 +162,15 @@ warm_a/b + holdout.json 中的 test_movies
 
 `scripts/evaluate_warmup.py --config configs/test_warmup.yaml --run-root runs` 运行正式回放。`data_root`、`arrivals_root`、`holdout_path`、`base_run`、`meta_run_root` 指向转换数据、三轮反馈、划分清单、底座和元训练运行根目录。`seeds` 指定要重载的 85 部电影属性组权重，`batch_size` 控制最终集评分批量。加 `--smoke` 时用首个种子回放全部测点，输出到 `0.3-smoke/`。[配置](../configs/test_warmup.yaml) · [运行入口](../scripts/evaluate_warmup.py)
 
-正式运行按种子输出到 `runs/0.3-attribute-n85-s<种子>/`。其中 `config.yaml` 可复跑本次配置。`logits.npz` 的 `counts` 标记四个测点，`logits` 形状为 `[4, 123787]`，各行使用同一最终集行序。`metrics.json` 记录代码提交、种子、所选元训练步数、底座及生成器权重摘要、划分及批次清单摘要，以及逐点电影数、交互数、有限性和 logits 摘要。0.7 对齐标签时可用 `final_eval_sha256` 核对整份评分源 NPZ，再计算各点的推荐指标。[实验登记表](EXPERIMENTS.md)
+正式运行按种子输出到 `runs/0.3-attribute-n85-s<种子>/`。其中 `config.yaml` 可复跑本次配置。`logits.npz` 的 `counts` 标记四个测点，`logits` 形状为 `[4, 123787]`，各行使用同一最终集行序。`metrics.json` 记录代码提交、种子、所选元训练步数、底座及生成器权重摘要、划分及批次清单摘要，以及逐点电影数、交互数、有限性和 logits 摘要。`final_eval_sha256` 标识整份最终集 NPZ。[实验登记表](EXPERIMENTS.md)
+
+### 3.8 四测点指标报告
+
+`compute_metrics(labels, logits, user_ids)` 接收同一训练种子、同一测点的三个等长一维数组，返回 `auc`、`gauc`、`logloss`、`rows`、`valid_users`、`total_users` 和 `undefined`。AUC 对正负样本同分计半分。GAUC 对同时有正负样本的用户按评估交互数加权。logloss 对全部交互取平均。缺少正负样本对的 AUC 或 GAUC 返回 `None`，`undefined` 按指标名给出原因。[指标实现](../src/coldstart/eval/metrics.py) · [计算口径](DECISIONS.md#2026-11-29--07-评估指标与物品热度分组)
+
+`scripts/report_metrics.py --config configs/metrics_attribute.yaml --run-dir <报告目录>` 读取 YAML 中的 `method`、`data_root` 和 `runs`。每个运行由 `seed` 和 `run_dir` 指定，提供 §3.7 格式的 `logits.npz` 和 `metrics.json`。入口以 `final_eval / score` 获取标签和用户 ID，核对评分源、预测摘要及测点顺序，并要求各种子共用相同的底座、物品划分和反馈批次。0.6 增加方法时可按这一格式接入。[报告入口](../scripts/report_metrics.py) · [配置](../configs/metrics_attribute.yaml)
+
+报告目录保存实际 `config.yaml` 及 `metrics.json`。JSON 中的 `runs[].points` 按种子保存四个测点的指标和覆盖数，`summary` 按测点保存 3–5 个种子的均值和样本标准差。加 `--smoke` 时只处理第一个种子，`summary` 为空。输入与已有结果一致时可以复跑，冲突时保留原报告。[实验登记表](EXPERIMENTS.md)
 
 ## 4. 不变量与测试归属
 
@@ -189,4 +199,6 @@ warm_a/b + holdout.json 中的 test_movies
 | 适配状态逐轮接续，评分向量只加一次累计历史校准。单轮适配与 0.2 一致，底座与生成器全程冻结（§6.4） | `test_warm_round_carries_uncalibrated_vector`、`test_warmup_preserves_model_weights` | 已实现（0.3） |
 | 仅在前一点评分后开放新批次。翻转未来反馈或最终标签时，对应测点的电影向量、历史和预测逐值相同（§6.2、§6.4–5） | `test_replay_reads_arrivals_in_order`、`test_future_feedback_cannot_change_prior_scores`、`test_final_labels_cannot_change_any_scores` | 已实现（0.3） |
 | 保存的预测保留测点和最终集行序，批次清单的物品划分必须与底座一致（§6.3、§6.5） | `test_saved_logits_keep_stage_and_row_order`、`test_warmup_config_rejects_mismatched_arrival_holdout` | 已实现（0.3） |
-| 指标实现可由手算样例核对（§6.6） | 待 0.7 计划命名 | 规划（0.7） |
+| 指标与手算结果一致，覆盖同分、单类用户、无定义指标和极端 logit（§6.6） | `test_metrics_match_hand_calculated_example`、`test_metrics_handle_ties_and_undefined_groups`、`test_logloss_is_stable_for_extreme_logits` | 已实现（0.7） |
+| 预测与同源最终集按原行序、原测点配对，各种子共用底座、物品划分和反馈批次（§6.5–6） | `test_report_preserves_final_row_and_point_order`、`test_report_rejects_mismatched_evidence` | 已实现（0.7） |
+| 逐种子计算后按测点汇总样本标准差，保留无定义指标和已有报告 | `test_report_aggregates_per_seed_with_sample_std`、`test_report_keeps_undefined_metrics_in_json`、`test_report_smoke_cli_repeats_and_preserves_conflicts` | 已实现（0.7） |
