@@ -15,13 +15,14 @@
 | `src/coldstart/data/movielens.py` | 加载 NPZ 和物品表，为底座训练与元训练提供按已验证电影清单筛选的 Dataset | 0.1、0.4 | 已实现 |
 | `src/coldstart/models/base_dnn.py` | 按 schema 对槽位池化，支持传入外部电影向量，经同一 MLP 输出 logit | 0.1、0.2 | 已实现 |
 | `scripts/train_base.py`、`configs/base_*.yaml` | 运行合成冒烟或真实底座预训练，保存权重、配置和重载记录 | 0.1、0.4 | 已实现 |
-| `src/coldstart/data/splits.py`、`scripts/prepare_holdout.py` | 生成和核验物品级留出清单，统计伪新与测试电影的邻居覆盖，通过 CLI 发布两份派生产物 | 0.4 | 已实现 |
+| `src/coldstart/data/splits.py`、`scripts/prepare_holdout.py` | 生成和核验主实验 9:1 或独立诊断 8:2 的物品级清单，统计各自的邻居覆盖 | 0.4、0.2.1 | 已实现 |
 | `src/coldstart/data/splits.py`、`scripts/prepare_warm_arrivals.py` | 按测试电影核对 A/B 的交互键，固定 B 的两组成员，通过 CLI 发布三轮反馈和清单 | 0.5 | 已实现 |
-| `src/coldstart/data/meta_tasks.py` | 按电影 ID 配对伪新电影的 A/B，校验反馈，组织元训练与元验证名单 | 0.2 | 已实现 |
+| `src/coldstart/data/meta_tasks.py` | 按电影 ID 配对伪新电影的 A/B，校验反馈，组织原 85/21 名单和扩展的 191 部训练名单 | 0.2、0.2.1 | 已实现 |
 | `src/coldstart/data/visible_hist.py` | 从一部电影已开放的交互中提取正反馈用户，供 A 上校准及后续逐轮更新复用 | 0.2 | 已实现 |
 | `src/coldstart/models/generators/attribute.py` | 用电影属性或共享参数生成冷初值，再以可见正反馈校准已适配的电影向量 | 0.2 | 已实现 |
-| `src/coldstart/train/meta.py` | 提供元训练和测试回放共用的逐片一步适配、正反馈均值。在元训练中以 A 适配和校准，对 B 评分并计算外层损失 | 0.2、0.3 | 已实现 |
-| `scripts/train_meta.py`、`configs/meta_training.yaml` | 运行元训练、验证和训练预算诊断，保存选中的生成器与校准层权重 | 0.2 | 已实现 |
+| `src/coldstart/train/meta.py` | 提供逐片一步适配、正反馈均值和外部向量评分。元验证可对同一份 B 返回 cold 和 A 适配校准后的预测 | 0.2、0.3、0.2.1 | 已实现 |
+| `scripts/train_meta.py`、`configs/meta_training.yaml`、`configs/meta_train_size.yaml` | 运行元训练，按元验证损失选择权重。8:2 诊断另保存各检查点的逐行预测 | 0.2、0.2.1 | 已实现 |
+| `scripts/report_meta_size.py` | 核验六组元验证运行、同种子的随机 cold 对照与共同预算，按种子配对比较 85、191 部训练电影 | 0.2.1 | 已实现 |
 | `src/coldstart/eval/warmup.py` | 从属性初值或随机初值出发，逐片适配并在完整最终集按源行序评分，随后开放下一轮反馈 | 0.3、0.6.1 | 已实现 |
 | `scripts/evaluate_warmup.py`、`configs/test_warmup.yaml`、`configs/warmup_random.yaml` | 核对底座与划分，按方法加载属性组权重或按种子初始化电影向量，保存四测点 logits | 0.3、0.6.1 | 已实现 |
 | `src/coldstart/eval/metrics.py` | 用按行对齐的标签、logits 和用户 ID 计算单个测点的指标及用户覆盖数 | 0.7 | 已实现 |
@@ -46,6 +47,12 @@ base_candidate + holdout.json ─▶ base_train ─▶ train_base.py / BaseDNN �
 meta_a/b + holdout.json + items.npz ─▶ 按电影配对 A/B，固定 85 部训练、21 部验证
   └─ 属性 → 初值 → A 上适配 → A 正反馈校准 → 冻结底座对 B 评分
       └─ 训练电影的 B 损失更新共享模块，验证电影的 B 损失用于选权重 ─▶ runs/0.2-*/
+
+同源老电影 ID ─▶ prepare_holdout.py --ratio 8:2 ─▶ artifacts/holdouts/0.2.1/
+  ├─ 846 部底座电影的候选交互 ─▶ train_base.py ─▶ runs/0.2.1-base/
+  └─ 212 部伪新电影的 A/B + 新底座 ─▶ train_meta.py（85 或 191 部训练，共用 21 部验证）
+      └─ 六份 validation.npz + 同源元验证 B ─▶ report_meta_size.py ─▶ runs/0.2.1-meta-size/
+
 warm_a/b + holdout.json 中的 test_movies
   └─ prepare_warm_arrivals.py ─▶ artifacts/arrivals/0.5/{warm_1.npz, warm_2.npz, warm_3.npz, manifest.json}
 
@@ -110,6 +117,7 @@ warm_a/b + holdout.json 中的 test_movies
 |---|---|
 | `artifacts/holdouts/0.4/holdout.json` | `version`、`algorithm`、`split_seed` 及升序的 `base_movies`、`pseudo_movies`、`test_movies`。固定种子 42 对排序后的老电影 ID 做 PCG64 置换，得到 952 部底座电影和 106 部伪新电影。测试组为物品表中其余 1127 部电影。三个建模入口共用此清单。 |
 | `artifacts/holdouts/0.4/neighbors.json` | 分 `pseudo`、`test` 两组记录每部目标电影的可用邻居位置数、0 至 10 个可用邻居的电影数分布，以及落入伪新组的位置数、总位置数和占比。0.6 的 GME 基线可据此解释邻居覆盖。原始邻居名单保存在物品表中。 |
+| `artifacts/holdouts/0.2.1/holdout.json`、同目录 `neighbors.json` | 上述命令指定 `--ratio 8:2 --output artifacts/holdouts/0.2.1` 后生成。清单使用 `version: 2` 和 `ratio: "8:2"`，包括 846 部底座、212 部伪新和原 1127 部测试电影。邻居统计依该清单计算。0.2.1 通过清单筛选底座和元训练交互。 |
 
 `scripts/train_base.py --config <yaml> --run-dir <目录>` 使用同一 Dataset、DataLoader 和底座完成训练与权重重载。两种配置共用 `seed`、`batch_size`、`learning_rate`。合成冒烟配置指定 `data.split: synthetic_smoke`、`data.rows` 和 `steps`。真实底座配置指定 `data.split: base_train`、`data.root`、`data.holdout_path` 和 `epochs`，每轮完整遍历底座组交互并保留尾批。[冒烟配置](../configs/base_smoke.yaml) · [真实底座配置](../configs/base_holdout.yaml)
 
@@ -176,6 +184,20 @@ warm_a/b + holdout.json 中的 test_movies
 
 报告目录保存实际 `config.yaml` 及 `metrics.json`。JSON 中的 `runs[].points` 按种子保存四个测点的指标和覆盖数，`summary` 按测点保存 3–5 个种子的均值和样本标准差。加 `--smoke` 时只处理第一个种子，`summary` 为空。输入与已有结果一致时可以复跑，冲突时保留原报告。[实验登记表](EXPERIMENTS.md)
 
+### 3.9 元训练电影数的独立诊断
+
+0.2.1 先用 `configs/base_holdout_82.yaml` 指向 §3.4 的 8:2 清单，训练一份供两种规模共用的冻结底座。对经源电影 ID 核验的清单，`make_extended_meta_split(holdout, split_seed=2026)` 重建种子 42 的原 9:1 伪新组。返回的训练名单以前 85 部原训练电影开头，再按 ID 升序追加 106 部。验证名单保留原 21 部及顺序。两组各片的 A、B 均有 20 条。[电影名单接口](../src/coldstart/data/meta_tasks.py) · [底座配置](../configs/base_holdout_82.yaml)
+
+`train_meta.py` 读取 `configs/meta_train_size.yaml`，由 `experiment_id: "0.2.1"` 选择诊断，`movies_per_block: 85` 指定每 22 步处理的电影部次。两组均用 20 个预算块，每个种子各产生两次运行。四个检查点调用 `score_validation_queries(backbone, generator, tasks, inner_lr)`，返回两份形状为 `[电影数, 每片 B 行数]` 的 logits。cold 评分只使用上架属性产生的电影向量，随后用 A 全部反馈做一步适配、用 A 正反馈校准，再对同一批 B 评分。随机 cold 与 0.6.1 共用 `random_movie_vectors`，每个种子按 ID 升序为每部验证电影抽一个 10 维向量，两种训练规模共享这组预测。[诊断配置](../configs/meta_train_size.yaml) · [成对评分接口](../src/coldstart/train/meta.py) · [随机初值](../src/coldstart/eval/warmup.py)
+
+| 运行产物 | 接口与用途 |
+|---|---|
+| `runs/0.2.1-base/` | 底座权重、8:2 清单副本与摘要、实际配置和训练记录，格式同 §3.4。 |
+| `runs/0.2.1-attribute-n<85或191>-s<种子>/` | 配置、名单、选中权重和运行指标沿用 §3.6。`validation.npz` 的 `steps` 标明四个检查点。`cold` 和 `adapted` 的形状均为 `[4, 420]`，`random_cold` 为 `[420]`。`movie_ids`、`user_ids` 和 `labels` 标识同一批 B 的 420 行，按电影 ID 升序、片内 B 源行序排列。 |
+| `runs/0.2.1-meta-size/metrics.json` | `report_meta_size.py` 从同源 `meta_b` 复核逐行标识与标签，核对清单、底座、训练覆盖和同种子的随机预测，复用 §3.8 的指标函数。报告保存逐种子曲线、固定第 440 步比较、按适配后 B logloss 最低且并列取最早的检查点比较，以及配对差值的均值和样本标准差。 |
+
+阶段 0 的四测点主表继续使用 §3.7–3.8 的 9:1 回放与最终集报告。0.2.1 的两测点均使用伪新电影的验证 B，完整训练与报告只依赖老电影的候选交互、元训练 A/B、物品表和对应清单。[诊断报告入口](../scripts/report_meta_size.py)
+
 ## 4. 不变量与测试归属
 
 | 不变量（[AGENTS.md](../AGENTS.md) §6） | 守护测试 | 状态 |
@@ -199,6 +221,10 @@ warm_a/b + holdout.json 中的 test_movies
 | B 标签无法改变本次评分的电影表示或 logits，校准只聚合本片 A 正反馈（§6.4） | `test_visible_hist_uses_only_open_positive_users`、`test_query_labels_cannot_change_current_scores` | 已实现（0.2） |
 | B 损失可跨一步适配更新生成器，冻结底座保留原权重。元验证不更新共享参数，最终集独立于元训练（§6.5） | `test_query_gradient_updates_generator_only_with_frozen_backbone`、`test_meta_validation_is_read_only`、`test_meta_training_uses_only_pseudo_feedback` | 已实现（0.2） |
 | 各电影规模按同一预算训练，选中权重与底座可重载复现预测 | `test_meta_diagnostic_budget_and_reload`、`test_meta_training_uses_only_pseudo_feedback` | 已实现（0.2） |
+| 8:2 清单与原 9:1 嵌套，默认清单逐字节复现，固定原 85/21 名单和训练与验证互斥 | `test_nested_82_holdout_preserves_original_split`、`test_82_holdout_rejects_changed_format_or_membership`、`test_extended_meta_split_keeps_original_movies` | 已实现（0.2.1） |
+| 两种规模的正式采样均覆盖全部训练电影，预算同为 440 步、1,700 部次。元验证可独立于测试反馈和最终集运行，重载选中权重复现该步全部预测 | `test_meta_size_budget_and_coverage`、`test_meta_size_cli_saves_validation_and_reloads_without_test_files` | 已实现（0.2.1） |
+| 验证 A 标签不能改变 cold 预测，验证 B 标签不能改变两测点预测。两种规模共用同种子的随机 cold 抽样 | `test_meta_validation_cold_and_adapted_visibility`、`test_validation_random_vectors_match_seeded_replay_distribution`、`test_meta_size_report_rejects_mismatched_evidence` | 已实现（0.2.1） |
+| 固定步与选点均按种子配对，差值符号、样本标准差与 GAUC 覆盖可复算，报告拒绝底座、名单、预算或预测行序不符的运行 | `test_meta_size_report_pairs_seeds_and_checkpoints`、`test_meta_size_report_rejects_mismatched_evidence` | 已实现（0.2.1） |
 | 属性组的纯冷电影向量只依赖上架属性，反馈文件尚未开放时即可评分（§6.3–4） | `test_cold_uses_only_item_attributes` | 已实现（0.3） |
 | 适配状态逐轮接续，评分向量只加一次累计历史校准。单轮适配与 0.2 一致，底座与生成器全程冻结（§6.4） | `test_warm_round_carries_uncalibrated_vector`、`test_warmup_preserves_model_weights` | 已实现（0.3） |
 | 两种方法均在前一点评分后开放新批次。翻转未来反馈或最终标签时，对应测点的电影向量、历史和预测逐值相同（§6.2、§6.4–5） | `test_replay_reads_arrivals_in_order`、`test_future_feedback_cannot_change_prior_scores`、`test_final_labels_cannot_change_any_scores` | 已实现（0.3、0.6.1） |
