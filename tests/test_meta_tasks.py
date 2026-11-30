@@ -118,3 +118,23 @@ def test_visible_hist_uses_only_open_positive_users():
     features[-1, MOVIE_INDEX] = 45
     with pytest.raises(ValueError):
         positive_users(features, labels)
+
+
+def test_extended_meta_split_keeps_original_movies():
+    from coldstart.data.meta_tasks import make_extended_meta_split
+
+    old = np.arange(100, 1158)
+    items = np.arange(100, 1160)
+    original = make_holdout(old, items, 42)
+    original_train, original_validation = make_meta_split(original["pseudo_movies"])
+    extended = make_holdout(old[::-1], items[::-1], 42, ratio="8:2")
+    train, validation = make_extended_meta_split(extended)
+    assert train[:85] == original_train and validation == original_validation
+    assert len(train) == 191 and len(validation) == 21
+    assert set(train).isdisjoint(validation)
+    assert set(train + validation) == set(extended["pseudo_movies"])
+    assert train[85:] == sorted(set(extended["pseudo_movies"]) - set(original["pseudo_movies"]))
+    for invalid in (original, make_holdout(old, items, 7, ratio="8:2"),
+                    make_holdout(old[:100], items, 42, ratio="8:2")):
+        with pytest.raises(ValueError):
+            make_extended_meta_split(invalid)

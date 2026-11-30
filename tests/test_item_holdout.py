@@ -1,4 +1,5 @@
 """Contracts for the fixed MovieLens item holdout and its modeling views."""
+import hashlib
 import json
 from pathlib import Path
 
@@ -182,3 +183,43 @@ def test_neighbor_coverage_counts_only_base_movies(tmp_path):
         assert group["pseudo_positions"] == pseudo
         assert group["total_positions"] == total
         assert group["pseudo_fraction"] == pytest.approx(pseudo / total)
+
+
+def test_nested_82_holdout_preserves_original_split(converted, tmp_path):
+    from scripts.prepare_holdout import prepare_holdout
+
+    old_path, new_path = tmp_path / "v1", tmp_path / "v2"
+    original = prepare_holdout(converted, old_path, 42)
+    # The digest is from the accepted 0.4 run, including its JSON formatting.
+    assert hashlib.sha256((old_path / "holdout.json").read_bytes()).hexdigest() == (
+        "516fe0d134da25b56fd08f86cb78d2d9161aae87ad85e2eecd10e6b7525ebded"
+    )
+    prepare_holdout(converted, old_path, 42, ratio="9:1")
+    extended = prepare_holdout(converted, new_path, 42, ratio="8:2")
+    assert extended["version"] == 2 and extended["ratio"] == "8:2"
+    base, pseudo, test = [set(extended[name]) for name in ("base_movies", "pseudo_movies", "test_movies")]
+    assert (len(base), len(pseudo), len(test), len(base | pseudo | test)) == (846, 212, 1127, 2185)
+    assert set(original["pseudo_movies"]) < pseudo
+    assert base < set(original["base_movies"])
+    assert extended["test_movies"] == original["test_movies"]
+    for (split, purpose, _, group), expected_rows in zip(VIEWS, (609656, 4240, 4240)):
+        view = MovieLensDataset(converted, split, purpose, holdout_path=new_path / "holdout.json")
+        assert len(view) == expected_rows
+        assert np.unique(view.features[:, MOVIE_INDEX]).tolist() == extended[group]
+
+
+def test_82_holdout_rejects_changed_format_or_membership(tmp_path):
+    from scripts.prepare_holdout import prepare_holdout
+
+    root, output = tmp_path / "source", tmp_path / "split"
+    make_small_dataset(root)
+    original = prepare_holdout(root, output, 42, ratio="8:2")
+    path = output / "holdout.json"
+    for record in (dict(original, ratio="2:1"), dict(original, version=1),
+                   {k: v for k, v in original.items() if k != "ratio"},
+                   dict(original, pseudo_movies=original["pseudo_movies"][::-1])):
+        path.write_text(json.dumps(record))
+        with pytest.raises(ValueError):
+            MovieLensDataset(root, "base_train", "base_train", holdout_path=path)
+    with pytest.raises(ValueError, match="ratio"):
+        prepare_holdout(root, output, 42, ratio="1:1")

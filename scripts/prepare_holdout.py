@@ -40,14 +40,14 @@ def _publish(output, documents):
                     raise FileExistsError(f"conflicting holdout artifact at {existing}") from error
 
 
-def prepare_holdout(root, output, split_seed):
+def prepare_holdout(root, output, split_seed, *, ratio="9:1"):
     """Validate the three old-movie sources and atomically publish both JSON files."""
     old = _source_movies(root, Split.BASE_CANDIDATE)
     for split in (Split.META_A, Split.META_B):
         if not np.array_equal(_source_movies(root, split), old):
             raise ValueError(f"{split.value} movie IDs differ from base_candidate")
     items = load_items(root)
-    holdout = make_holdout(old, items["movie_id"], split_seed)
+    holdout = make_holdout(old, items["movie_id"], split_seed, ratio=ratio)
     coverage = neighbor_coverage(items, holdout)
     _publish(output, {"holdout.json": holdout, "neighbors.json": coverage})
     return holdout
@@ -58,7 +58,8 @@ if __name__ == "__main__":
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--split-seed", type=int, required=True)
+    parser.add_argument("--ratio", choices=("9:1", "8:2"), default="9:1")
     args = parser.parse_args()
-    split = prepare_holdout(args.root, args.output, args.split_seed)
+    split = prepare_holdout(args.root, args.output, args.split_seed, ratio=args.ratio)
     for name in ("base_movies", "pseudo_movies", "test_movies"):
         print(f"{name}: {len(split[name])}")

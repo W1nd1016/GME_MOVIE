@@ -20,8 +20,10 @@ def _movie_ids(values):
     return np.unique(ids)
 
 
-def make_holdout(old_ids, item_ids, split_seed):
-    """Partition old movies 9:1, then take the remaining item IDs as test movies."""
+def make_holdout(old_ids, item_ids, split_seed, *, ratio="9:1"):
+    """Keep a fixed permutation of old movies; its prefix is the pseudo group."""
+    if ratio not in ("9:1", "8:2"):
+        raise ValueError("holdout ratio must be 9:1 or 8:2")
     if type(split_seed) is not int or not 0 <= split_seed < 2**32:
         raise ValueError("holdout split_seed must be an integer in [0, 2**32)")
     old = _movie_ids(old_ids)
@@ -34,15 +36,19 @@ def make_holdout(old_ids, item_ids, split_seed):
 
     rng = np.random.Generator(np.random.PCG64(split_seed))
     shuffled = rng.permutation(old)
-    pseudo_count = max(1, (old.size + 5) // 10)
-    return {
-        "version": 1,
+    pseudo_tenths = 1 if ratio == "9:1" else 2
+    pseudo_count = max(1, (old.size * pseudo_tenths + 5) // 10)
+    record = {
+        "version": 1 if ratio == "9:1" else 2,
         "algorithm": "PCG64",
         "split_seed": split_seed,
         "base_movies": np.sort(shuffled[pseudo_count:]).tolist(),
         "pseudo_movies": np.sort(shuffled[:pseudo_count]).tolist(),
         "test_movies": test.tolist(),
     }
+    if ratio == "8:2":
+        record["ratio"] = ratio
+    return record
 
 
 def validate_holdout(raw_bytes, old_ids, item_ids):
@@ -54,7 +60,8 @@ def validate_holdout(raw_bytes, old_ids, item_ids):
         movies = record.get(key)
         if not isinstance(movies, list) or any(type(movie) is not int for movie in movies):
             raise ValueError(f"holdout {key} must be a list of integer movie IDs")
-    expected = make_holdout(old_ids, item_ids, record.get("split_seed"))
+    expected = make_holdout(old_ids, item_ids, record.get("split_seed"),
+                            ratio=record.get("ratio", "9:1"))
     if record != expected:
         raise ValueError("holdout does not match its format, source movie IDs or split seed")
     return record
