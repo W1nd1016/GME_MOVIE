@@ -26,7 +26,7 @@
 | `scripts/evaluate_warmup.py`、`configs/test_warmup.yaml` | 核对物品划分、批次清单和两份模型权重的来源，保存各训练种子的四测点 logits | 0.3 | 已实现 |
 | `src/coldstart/eval/metrics.py` | 用按行对齐的标签、logits 和用户 ID 计算单个测点的指标及用户覆盖数 | 0.7 | 已实现 |
 | `scripts/report_metrics.py`、`configs/metrics_attribute.yaml` | 核对回放来源与预测行序，按测点汇总一个方法在多个训练种子下的结果 | 0.7 | 已实现 |
-| `src/coldstart/models/generators/` | 扩充 Meta-Embedding、GME-P/G/A、MWUF、CVAR 等基线 | 0.6 | 规划 |
+| `src/coldstart/models/generators/` | 扩充 GME-P/G/A、MWUF 和 CVAR 的冷启动模块 | 0.6.2–0.6.4 | 规划 |
 | `src/coldstart/semantic_id/` | 冻结内容编码、RQ-VAE 训练与语义 ID 分配 | 阶段 1 | 规划 |
 | `src/coldstart/models/calibration.py` | warm-up 校准：早期用户聚合 + scaling / shifting | 阶段 2 | 规划 |
 

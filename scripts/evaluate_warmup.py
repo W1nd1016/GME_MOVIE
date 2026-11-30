@@ -1,4 +1,4 @@
-"""Replay three MovieLens arrivals with a fixed, meta-validated attribute generator."""
+"""Replay three MovieLens arrivals from random or meta-trained movie embeddings."""
 
 import argparse
 import errno
@@ -15,7 +15,7 @@ import yaml
 
 from coldstart.data.meta_tasks import make_meta_split
 from coldstart.data.splits import WARM_ARRIVAL_ALGORITHM
-from coldstart.eval.warmup import replay
+from coldstart.eval.warmup import RANDOM_INIT_STD, replay
 from coldstart.models.generators.attribute import MetaGenerator
 
 if __package__:
@@ -103,12 +103,17 @@ def publish(staged, output):
 
 def run(config_path, run_root, *, smoke=False):
     config = yaml.safe_load(Path(config_path).read_bytes())
+    method = config.get("method", "attribute")
+    if method not in ("attribute", "random"):
+        raise ValueError(f"unknown movie initialization method: {method}")
+    if method == "random" and config.get("inner_lr") != 0.1:
+        raise ValueError("the random baseline requires the shared adaptation rate of 0.1")
     smoke = smoke or config.get("smoke", False)
     seeds, batch_size = config["seeds"], config["batch_size"]
     if (not isinstance(seeds, list) or not seeds
             or any(type(s) is not int or not 0 <= s < 2**32 for s in seeds)
             or len(set(seeds)) != len(seeds)):
-        raise ValueError("expected distinct 32-bit training seeds")
+        raise ValueError("expected distinct 32-bit seeds")
     if type(batch_size) is not int or batch_size <= 0 or type(smoke) is not bool:
         raise ValueError("batch_size must be a positive integer and smoke a boolean")
     data_root, arrivals_root = Path(config["data_root"]), Path(config["arrivals_root"])
@@ -126,17 +131,27 @@ def run(config_path, run_root, *, smoke=False):
     run_root.mkdir(parents=True, exist_ok=True)
     replay_seeds = seeds[:1] if smoke else seeds
     for seed in replay_seeds:
-        suffix = f"attribute-n85-s{seed}"
-        meta_run = Path(config["meta_run_root"]) / f"0.2-{suffix}"
-        generator, model_evidence = load_generator(
-            meta_run, seed, backbone, base_evidence, holdout["pseudo_movies"]
-        )
-        run_id = "0.3-smoke" if smoke else f"0.3-{suffix}"
+        if method == "random":
+            generator = None
+            run_id = "0.6.1-random-smoke" if smoke else f"0.6.1-random-s{seed}"
+            model_evidence = {
+                "method": method, "inner_lr": config["inner_lr"], "seed_role": "initialization",
+                "initialization": {"distribution": "normal", "mean": 0.0, "std": RANDOM_INIT_STD},
+                "meta_training_steps": 0, "warm_steps_per_movie": len(COUNTS) - 1,
+            }
+        else:
+            suffix = f"attribute-n85-s{seed}"
+            meta_run = Path(config["meta_run_root"]) / f"0.2-{suffix}"
+            generator, model_evidence = load_generator(
+                meta_run, seed, backbone, base_evidence, holdout["pseudo_movies"]
+            )
+            run_id = "0.3-smoke" if smoke else f"0.3-{suffix}"
         with TemporaryDirectory(dir=run_root) as temporary:
             staged = Path(temporary) / run_id
             staged.mkdir()
             points = replay(backbone, generator, movies, data_root, arrivals_root,
-                            model_evidence["inner_lr"], batch_size=batch_size)
+                            model_evidence["inner_lr"], batch_size=batch_size,
+                            random_seed=seed if method == "random" else None)
             summaries = save_predictions(staged, points, len(movies), final["rows"])
             metrics = {**base_evidence, **model_evidence, "git_commit": git_commit, "seed": seed,
                        "arrivals_manifest_sha256": sha256(manifest), "final_source": final["source"],

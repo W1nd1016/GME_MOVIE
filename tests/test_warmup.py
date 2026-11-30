@@ -1,11 +1,15 @@
 """Protocol checks for four-point replay with the actual MovieLens split reader."""
 from dataclasses import dataclass
+import hashlib
 import json
 from pathlib import Path
+import subprocess
+import sys
 
 import numpy as np
 import pytest
 import torch
+import yaml
 from torch import nn
 
 from coldstart.data.meta_tasks import MovieTask
@@ -58,11 +62,14 @@ class ReplayCase:
     data: Path
     arrivals: Path
 
-    def points(self):
+    def points(self, random_seed=None, *, movies=MOVIES, batch_size=4):
         from coldstart.eval.warmup import replay
 
-        return replay(self.base, self.generator, list(MOVIES), self.data, self.arrivals,
-                      INNER_LR, batch_size=4)
+        if random_seed is None:
+            return replay(self.base, self.generator, movies, self.data, self.arrivals,
+                          INNER_LR, batch_size=batch_size)
+        return replay(self.base, None, movies, self.data, self.arrivals,
+                      INNER_LR, random_seed=random_seed, batch_size=batch_size)
 
 
 @pytest.fixture
@@ -134,6 +141,55 @@ def test_cold_uses_only_item_attributes(case):
         assert torch.equal(getattr(after, field), getattr(before, field))
 
 
+def test_random_init_is_seeded_per_replay(case):
+    (case.data / "items.npz").unlink()
+    for path in case.arrivals.glob("warm_*.npz"):
+        path.unlink()
+    rng = torch.Generator(device="cpu").manual_seed(123)
+    expected = torch.randn((len(MOVIES), 1), generator=rng, dtype=torch.double) * 0.01
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        state = torch.get_rng_state()
+        cold = next(case.points(123))
+        assert torch.equal(torch.get_rng_state(), state)
+        torch.rand(20)
+        reordered = next(case.points(123, movies=MOVIES[::-1], batch_size=2))
+        other_seed = next(case.points(456))
+    for point in (cold, reordered):
+        assert point.count == 0 and torch.count_nonzero(point.history_means) == 0
+        assert torch.equal(point.adapted, expected)
+        assert torch.equal(point.scoring_vectors, expected)
+        final, _ = read_split(case.data, "final_eval")
+        torch.testing.assert_close(point.logits, expected_scores(case, final, expected))
+    assert torch.all(other_seed.adapted != expected)
+
+
+def test_random_warmup_matches_per_movie_gradient(case):
+    weights = {key: value.clone() for key, value in case.base.state_dict().items()}
+    points = list(case.points(123))
+    assert [p.count for p in points] == [0, 20, 30, 40]
+    adapted = points[0].adapted.clone()
+    final, _ = read_split(case.data, "final_eval")
+    positive_ids = [[], []]
+    for number, point in enumerate(points[1:], 1):
+        features, labels = read_split(case.arrivals, f"warm_{number}")
+        for i, movie in enumerate(MOVIES):
+            mask = features[:, MOVIE_INDEX] == movie
+            users, feedback = features[mask, USER_INDEX], labels[mask]
+            predictions = (case.base.embedding(users)[:, 0] + adapted[i, 0]).sigmoid()
+            adapted[i] -= INNER_LR * (predictions - feedback).mean()
+            positive_ids[i].extend(users[feedback == 1].tolist())
+            mean = case.base.embedding(torch.tensor(positive_ids[i])).mean(0)
+            torch.testing.assert_close(point.history_means[i], mean)
+        torch.testing.assert_close(point.adapted, adapted)
+        assert torch.equal(point.scoring_vectors, point.adapted)
+        torch.testing.assert_close(point.logits, expected_scores(case, final, adapted))
+    assert points[2].adapted[0].item() < points[1].adapted[0].item()
+    for key, value in case.base.state_dict().items():
+        assert torch.equal(value, weights[key])
+    assert all(p.grad is None for p in case.base.parameters())
+
+
 def test_warm_round_carries_uncalibrated_vector(case):
     points = list(case.points())
     assert [p.count for p in points] == [0, 20, 30, 40]
@@ -167,11 +223,12 @@ def test_warm_round_carries_uncalibrated_vector(case):
     assert points[1].scoring_vectors[0].item() != points[1].adapted[0].item()
 
 
+@pytest.mark.parametrize("seed", [None, 123], ids=["attribute", "random"])
 @pytest.mark.parametrize("number", [1, 2, 3])
-def test_future_feedback_cannot_change_prior_scores(case, number):
-    before = list(case.points())
+def test_future_feedback_cannot_change_prior_scores(case, number, seed):
+    before = list(case.points(seed))
     flip_labels(case.arrivals, f"warm_{number}", movie=MOVIES[0])
-    after = list(case.points())
+    after = list(case.points(seed))
     final, _ = read_split(case.data, "final_eval")
     other_movie = final[:, MOVIE_INDEX] == MOVIES[1]
     for index, (old, new) in enumerate(zip(before, after, strict=True)):
@@ -186,17 +243,19 @@ def test_future_feedback_cannot_change_prior_scores(case, number):
     assert not torch.equal(before[number].logits[~other_movie], after[number].logits[~other_movie])
 
 
-def test_final_labels_cannot_change_any_scores(case):
-    before = list(case.points())
+@pytest.mark.parametrize("seed", [None, 123], ids=["attribute", "random"])
+def test_final_labels_cannot_change_any_scores(case, seed):
+    before = list(case.points(seed))
     flip_labels(case.data, "final_eval")
-    after = list(case.points())
+    after = list(case.points(seed))
     assert len(before) == len(after) == 4
     for old, new in zip(before, after):
         for field in FIELDS:
             assert torch.equal(getattr(old, field), getattr(new, field))
 
 
-def test_replay_reads_arrivals_in_order(case, monkeypatch):
+@pytest.mark.parametrize("seed", [None, 123], ids=["attribute", "random"])
+def test_replay_reads_arrivals_in_order(case, monkeypatch, seed):
     opened = []
     original_load = np.load
 
@@ -206,7 +265,7 @@ def test_replay_reads_arrivals_in_order(case, monkeypatch):
         return original_load(path, *args, **kwargs)
 
     monkeypatch.setattr(np, "load", observed)
-    points = iter(case.points())
+    points = iter(case.points(seed))
     for number, count in enumerate([0, 20, 30, 40]):
         point = next(points)
         assert point.count == count and point.logits.shape == (7,)
@@ -238,9 +297,6 @@ def test_saved_logits_keep_stage_and_row_order(case, tmp_path):
 
 
 def test_warmup_config_rejects_mismatched_arrival_holdout(tmp_path):
-    import hashlib
-    import yaml
-
     from scripts.evaluate_warmup import run
 
     default = Path(__file__).resolve().parents[1] / "configs" / "test_warmup.yaml"
@@ -272,3 +328,74 @@ def test_warmup_config_rejects_mismatched_arrival_holdout(tmp_path):
     with pytest.raises(ValueError, match="holdout"):
         run(path, output)
     assert not (output / "0.3-attribute-n85-s123").exists()
+
+
+def test_random_replay_cli_writes_report_inputs(case, tmp_path):
+    # The production CLI loads a default-sized checkpoint. No meta run is present.
+    base = tmp_path / "base"
+    base.mkdir()
+    holdout = tmp_path / "holdout.json"
+    holdout.write_text(json.dumps({"base_movies": [1], "pseudo_movies": [2], "test_movies": list(MOVIES)}))
+    (base / "holdout.json").write_bytes(holdout.read_bytes())
+    holdout_hash = hashlib.sha256(holdout.read_bytes()).hexdigest()
+    (base / "metrics.json").write_text(json.dumps({"data_split": "base_train", "holdout_sha256": holdout_hash}))
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(7)
+        torch.save(BaseDNN().state_dict(), base / "weights.pt")
+    arrivals = case.arrivals / "manifest.json"
+    splits = {}
+    for number, (source, size) in enumerate((("warm_a", 20), ("warm_b", 10), ("warm_b", 10)), 1):
+        splits[f"warm_{number}"] = {"source": source, "rows": len(MOVIES) * size, "rows_per_movie": size}
+    arrivals.write_text(json.dumps({"algorithm": "gme-warm-v1", "holdout_sha256": holdout_hash, "splits": splits}))
+
+    # User 42 has opposite labels on two different movies so GAUC is defined.
+    features, labels = read_split(case.data, "final_eval")
+    features[1, USER_INDEX] = features[0, USER_INDEX]
+    source = "synthetic_final.tfrecord"
+    final = case.data / "final_eval.npz"
+    np.savez(final, features=features.numpy().astype(np.int32), label=labels.numpy().astype(np.uint8))
+    (case.data / "manifest.json").write_text(json.dumps({"splits": {"final_eval": {
+        "source": source, "rows": len(labels)}}}))
+
+    seeds = [123, 456, 789]
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    run_root = tmp_path / "runs"
+    config = tmp_path / "replay.yaml"
+    config.write_text(yaml.safe_dump({
+        "method": "random", "seeds": seeds, "inner_lr": INNER_LR, "batch_size": 4,
+        "data_root": str(case.data), "arrivals_root": str(case.arrivals),
+        "base_run": str(base), "holdout_path": str(holdout),
+    }))
+    subprocess.run([sys.executable, str(scripts / "evaluate_warmup.py"),
+                    "--config", str(config), "--run-root", str(run_root)], check=True)
+
+    report_runs = []
+    for seed in seeds:
+        directory = run_root / f"0.6.1-random-s{seed}"
+        metadata = json.loads((directory / "metrics.json").read_text())
+        assert metadata["method"] == "random" and metadata["seed"] == seed
+        assert metadata["seed_role"] == "initialization"
+        assert metadata["initialization"] == {"distribution": "normal", "mean": 0.0, "std": 0.01}
+        assert metadata["meta_training_steps"] == 0 and metadata["warm_steps_per_movie"] == 3
+        assert metadata["inner_lr"] == INNER_LR
+        assert metadata["holdout_sha256"] == holdout_hash and metadata["final_source"] == source
+        for key, path in (("backbone_sha256", base / "weights.pt"), ("final_eval_sha256", final),
+                          ("arrivals_manifest_sha256", arrivals)):
+            assert metadata[key] == hashlib.sha256(path.read_bytes()).hexdigest()
+        with np.load(directory / "logits.npz") as saved:
+            np.testing.assert_array_equal(saved["counts"], [0, 20, 30, 40])
+            assert saved["logits"].shape == (4, len(labels))
+            assert np.isfinite(saved["logits"]).all()
+        report_runs.append({"seed": seed, "run_dir": str(directory)})
+
+    config = tmp_path / "report.yaml"
+    config.write_text(yaml.safe_dump({"method": "random", "data_root": str(case.data), "runs": report_runs}))
+    report_dir = tmp_path / "report"
+    subprocess.run([sys.executable, str(scripts / "report_metrics.py"),
+                    "--config", str(config), "--run-dir", str(report_dir)], check=True)
+    report = json.loads((report_dir / "metrics.json").read_text())
+    assert report["method"] == "random" and report["seeds"] == seeds
+    assert [p["count"] for p in report["summary"]] == [0, 20, 30, 40]
+    for point in report["summary"]:
+        for metric in ("auc", "gauc", "logloss"):
+            assert np.isfinite(point[metric]["mean"]) and np.isfinite(point[metric]["std"])

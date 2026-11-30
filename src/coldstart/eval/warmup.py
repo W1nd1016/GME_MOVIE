@@ -12,6 +12,9 @@ from coldstart.data.schema import MOVIE_INDEX, USER_INDEX, Purpose, Split
 from coldstart.train.meta import adapt_one_step, positive_user_mean
 
 
+RANDOM_INIT_STD = 0.01
+
+
 @dataclass(frozen=True)
 class ReplayPoint:
     """Movie tensors follow sorted test IDs. Logits follow the original final rows."""
@@ -33,6 +36,21 @@ def _attributes_for_movies(data_root, movies):
     attributes = np.column_stack((items["year"][indices], items["title"][indices],
                                   items["genres"][indices]))
     return torch.as_tensor(attributes, dtype=torch.long)
+
+
+@torch.no_grad()
+def _initial_vectors(embedding, generator, movies, data_root, random_seed):
+    if generator is None:
+        if type(random_seed) is not int or not 0 <= random_seed < 2**32:
+            raise ValueError("random initialization requires a 32-bit seed")
+        rng = torch.Generator(device="cpu").manual_seed(random_seed)
+        shape = (len(movies), embedding.embedding_dim)
+        return torch.randn(shape, dtype=embedding.weight.dtype, device="cpu", generator=rng) * RANDOM_INIT_STD
+    if random_seed is not None or generator.method != "attribute":
+        raise ValueError("attribute initialization requires an attribute generator and no random seed")
+    if any(p.requires_grad for p in generator.parameters()):
+        raise ValueError("replay requires a frozen generator")
+    return generator.initial(_attributes_for_movies(data_root, movies), embedding)
 
 
 def _read_round(arrivals_root, split, movies, per_movie):
@@ -57,12 +75,10 @@ def _score_final(backbone, features, movie_indices, vectors, batch_size):
 
 
 def replay(backbone, generator, test_movies, data_root, arrivals_root, inner_lr, *,
-           batch_size=512) -> Iterator[ReplayPoint]:
-    """Yield a fully scored point before reading feedback for the following round."""
-    if any(p.requires_grad for model in (backbone, generator) for p in model.parameters()):
-        raise ValueError("replay requires a frozen backbone and generator")
-    if generator.method != "attribute":
-        raise ValueError("0.3 cold starts require an attribute generator")
+           batch_size=512, random_seed=None) -> Iterator[ReplayPoint]:
+    """Use a frozen attribute generator, or pass None and a seed for random movie IDs."""
+    if any(p.requires_grad for p in backbone.parameters()):
+        raise ValueError("replay requires a frozen backbone")
     if type(batch_size) is not int or batch_size <= 0 or not math.isfinite(inner_lr) or inner_lr <= 0:
         raise ValueError("batch_size and inner_lr must be positive")
     ids = np.asarray(test_movies)
@@ -70,9 +86,7 @@ def replay(backbone, generator, test_movies, data_root, arrivals_root, inner_lr,
             or np.unique(ids).size != ids.size):
         raise ValueError("expected a nonempty list of distinct test movie IDs")
     movies = torch.as_tensor(np.sort(ids), dtype=torch.long)
-    attributes = _attributes_for_movies(data_root, movies)
-    with torch.no_grad():
-        adapted = generator.initial(attributes, backbone.embedding)
+    adapted = _initial_vectors(backbone.embedding, generator, movies, data_root, random_seed)
     final = MovieLensDataset(data_root, Split.FINAL_EVAL, Purpose.SCORE).features
     final_movies, movie_indices = final[:, MOVIE_INDEX].unique(sorted=True, return_inverse=True)
     if not torch.equal(final_movies, movies):
@@ -97,6 +111,6 @@ def replay(backbone, generator, test_movies, data_root, arrivals_root, inner_lr,
                 positive_user_mean(backbone.embedding, rows, feedback)
                 for rows, feedback in zip(cumulative, cumulative_labels)
             ])
-            scoring_vectors = generator.calibrate(adapted, history_means)
+            scoring_vectors = adapted if generator is None else generator.calibrate(adapted, history_means)
         logits = _score_final(backbone, final, movie_indices, scoring_vectors, batch_size)
         yield ReplayPoint(cumulative.shape[1], adapted, history_means, scoring_vectors, logits)
