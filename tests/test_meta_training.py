@@ -11,11 +11,11 @@ from coldstart.models.generators.attribute import MetaGenerator
 from coldstart.train.meta import query_loss, score_tasks
 
 
-def example_task(movie=50):
+def example_task(movie=50, *, year=60):
     support = torch.zeros((20, FEATURE_WIDTH), dtype=torch.long)
     support[:, MOVIE_INDEX] = movie
     support[:, USER_INDEX] = torch.arange(1, 21)
-    support[:, YEAR_INDEX] = 60
+    support[:, YEAR_INDEX] = year
     query = support.clone()
     query[:, USER_INDEX] += 20
     return MovieTask(movie_id=movie, attributes=support[0, YEAR_INDEX:].clone(),
@@ -33,6 +33,55 @@ def smooth_backbone():
         model.mlp[0].weight.fill_(1)
         model.mlp[2].weight.fill_(1)
     return model.requires_grad_(False).eval()
+
+
+def test_meta_validation_cold_and_adapted_visibility():
+    from coldstart.train.meta import score_validation_queries
+
+    base = smooth_backbone()
+    generator = MetaGenerator(1, "attribute").double()
+    with torch.no_grad():
+        generator.attribute.weight.fill_(0.2)
+        generator.calibration.weight.fill_(0.5)
+    parameters = list(base.parameters()) + list(generator.parameters())
+    before = [p.detach().clone() for p in parameters]
+    first, second = example_task(51), example_task(50, year=59)
+
+    def predict(tasks):
+        cold, adapted = score_validation_queries(base, generator, tasks, 0.1)
+        assert cold.shape == adapted.shape == (2, 20)
+        assert not cold.requires_grad and not adapted.requires_grad
+        reference = score_tasks(base, generator, tasks, 0.1, training=False)
+        for i, task in enumerate(tasks):
+            per_row = reference.initial[i].expand(len(task.query_features), -1)
+            expected = base(task.query_features, movie_embedding=per_row)
+            torch.testing.assert_close(cold[i], expected)
+        assert torch.equal(adapted, reference.query_logits)
+        return (reference.initial, cold), (reference.calibrated, adapted)
+
+    cold, adapted = predict([first, second])
+    cold_a, adapted_a = predict([replace(first, support_labels=1 - first.support_labels), second])
+    for old, changed in zip(cold, cold_a):
+        assert torch.equal(old, changed)
+    for old, changed in zip(adapted, adapted_a):
+        assert not torch.equal(old[0], changed[0])
+        assert torch.equal(old[1], changed[1])
+    flipped_b = [replace(task, query_labels=1 - task.query_labels) for task in (first, second)]
+    cold_b, adapted_b = predict(flipped_b)
+    for old, changed in zip(cold + adapted, cold_b + adapted_b):
+        assert torch.equal(old, changed)
+    assert all(torch.equal(p, old) and p.grad is None for p, old in zip(parameters, before))
+
+
+def test_validation_random_vectors_match_seeded_replay_distribution():
+    from coldstart.eval.warmup import random_movie_vectors
+
+    embedding = nn.Embedding(5, 10).double()
+    rng = torch.Generator(device="cpu").manual_seed(123)
+    expected = torch.randn((21, 10), dtype=torch.double, generator=rng) * 0.01
+    state = torch.get_rng_state()
+    assert torch.equal(random_movie_vectors(embedding, 21, 123), expected)
+    assert torch.equal(state, torch.get_rng_state())
 
 
 def test_query_labels_cannot_change_current_scores():
@@ -288,3 +337,85 @@ def test_meta_training_uses_only_pseudo_feedback(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="holdout"):
         run(config_path, tmp_path / "mismatch")
     assert not (tmp_path / "mismatch" / first.name).exists()
+
+
+def test_meta_size_budget_and_coverage():
+    from pathlib import Path
+
+    import yaml
+    from scripts.train_meta import movie_batches
+
+    path = Path(__file__).resolve().parents[1] / "configs/meta_train_size.yaml"
+    config = yaml.safe_load(path.read_bytes())
+    assert config["groups"] == {"attribute": [85, 191]}
+    assert config["checkpoints"] == [22, 110, 220, 440]
+    assert config["seeds"] == [123, 456, 789]
+    for seed in config["seeds"]:
+        for size in config["groups"]["attribute"]:
+            ids = list(range(size))
+            batches = list(movie_batches(ids, seed, config["batch_size"],
+                                         config["movies_per_block"], config["checkpoints"][-1]))
+            assert list(map(len, batches)) == ([4] * 21 + [1]) * 20
+            observed = [mid for batch in batches for mid in batch]
+            assert len(observed) == 1700 and set(observed) == set(ids)
+            for offset in range(0, 1700, 85):
+                assert len(set(observed[offset:offset + 85])) == 85
+
+
+def test_meta_size_cli_saves_validation_and_reloads_without_test_files(tmp_path):
+    import hashlib
+    import json
+    from pathlib import Path
+
+    import numpy as np
+    import yaml
+    from coldstart.data.splits import make_holdout
+    from coldstart.eval.metrics import compute_metrics
+    from scripts.train_meta import run
+    from test_meta_tasks import make_meta_source
+
+    root, path, _ = make_meta_source(tmp_path / "data", old_count=1058)
+    old = json.loads(path.read_bytes())
+    old_ids = old["base_movies"] + old["pseudo_movies"]
+    holdout = make_holdout(old_ids, old_ids + old["test_movies"], 42, ratio="8:2")
+    path.write_text(json.dumps(holdout))
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "holdout.json").write_bytes(path.read_bytes())
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    (base / "metrics.json").write_text(json.dumps({"data_split": "base_train", "holdout_sha256": digest}))
+    torch.manual_seed(7)
+    torch.save(BaseDNN().state_dict(), base / "weights.pt")
+    config = yaml.safe_load((Path(__file__).resolve().parents[1] / "configs/meta_train_size.yaml").read_bytes())
+    config.update(data_root=str(root), holdout_path=str(path), base_run=str(base), seeds=[123])
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(yaml.safe_dump(config))
+    output = tmp_path / "runs"
+    run(config_path, output, smoke=True)
+    directory = output / "0.2.1-smoke"
+    assert not (root / "final_eval.npz").exists() and not list(root.glob("warm*.npz"))
+    metrics = json.loads((directory / "metrics.json").read_bytes())
+    assert metrics["checkpoint_reload_verified"] and metrics["movie_tasks"] == 12
+    ids = json.loads((directory / "movies.json").read_bytes())["validation"]
+    tasks = load_meta_tasks(root, path)
+    ordered_tasks = [tasks[mid] for mid in sorted(ids)]
+    with np.load(directory / "validation.npz") as archive:
+        np.testing.assert_array_equal(archive["steps"], [1, 3])
+        np.testing.assert_array_equal(archive["movie_ids"], np.repeat(sorted(ids), 20))
+        np.testing.assert_array_equal(archive["labels"], torch.cat([t.query_labels for t in ordered_tasks]))
+        np.testing.assert_array_equal(archive["user_ids"], torch.cat(
+            [t.query_features[:, USER_INDEX] for t in ordered_tasks]))
+        assert archive["random_cold"].shape == (420,)
+        assert archive["cold"].shape == archive["adapted"].shape == (2, 420)
+        recomputed = [compute_metrics(archive["labels"], scores, archive["user_ids"])["logloss"]
+                      for scores in archive["adapted"]]
+        assert recomputed == [p["validation_query_logloss"] for p in metrics["checkpoints"]]
+        assert metrics["selected_step"] == archive["steps"][np.argmin(recomputed)]
+    assert metrics["validation_sha256"] == hashlib.sha256((directory / "validation.npz").read_bytes()).hexdigest()
+    run(directory / "config.yaml", output)
+    (directory / "validation.npz").write_bytes(b"damaged")
+    with pytest.raises(FileExistsError):
+        run(config_path, output, smoke=True)
+    (base / "holdout.json").write_text(json.dumps(old))
+    with pytest.raises(ValueError, match="holdout"):
+        run(config_path, output, smoke=True)

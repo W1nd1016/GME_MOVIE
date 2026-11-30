@@ -38,14 +38,19 @@ def _attributes_for_movies(data_root, movies):
     return torch.as_tensor(attributes, dtype=torch.long)
 
 
+def random_movie_vectors(embedding, movie_count, seed):
+    """Draw one independent CPU vector per movie in the caller's sorted ID order."""
+    if type(seed) is not int or not 0 <= seed < 2**32:
+        raise ValueError("random initialization requires a 32-bit seed")
+    rng = torch.Generator(device="cpu").manual_seed(seed)
+    shape = (movie_count, embedding.embedding_dim)
+    return torch.randn(shape, dtype=embedding.weight.dtype, device="cpu", generator=rng) * RANDOM_INIT_STD
+
+
 @torch.no_grad()
 def _initial_vectors(embedding, generator, movies, data_root, random_seed):
     if generator is None:
-        if type(random_seed) is not int or not 0 <= random_seed < 2**32:
-            raise ValueError("random initialization requires a 32-bit seed")
-        rng = torch.Generator(device="cpu").manual_seed(random_seed)
-        shape = (len(movies), embedding.embedding_dim)
-        return torch.randn(shape, dtype=embedding.weight.dtype, device="cpu", generator=rng) * RANDOM_INIT_STD
+        return random_movie_vectors(embedding, len(movies), random_seed)
     if random_seed is not None or generator.method != "attribute":
         raise ValueError("attribute initialization requires an attribute generator and no random seed")
     if any(p.requires_grad for p in generator.parameters()):

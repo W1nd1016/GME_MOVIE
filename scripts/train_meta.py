@@ -13,10 +13,13 @@ import numpy as np
 import torch
 import yaml
 
-from coldstart.data.meta_tasks import load_meta_tasks, make_meta_split
+from coldstart.data.meta_tasks import load_meta_tasks, make_extended_meta_split, make_meta_split
+from coldstart.data.schema import MOVIE_INDEX, USER_INDEX
+from coldstart.eval.metrics import compute_metrics
+from coldstart.eval.warmup import random_movie_vectors
 from coldstart.models.base_dnn import BaseDNN
 from coldstart.models.generators.attribute import MetaGenerator
-from coldstart.train.meta import query_loss, score_tasks
+from coldstart.train.meta import query_loss, score_interactions, score_tasks, score_validation_queries
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -64,7 +67,48 @@ def evaluate(backbone, generator, tasks, movie_ids, batch_size, inner_lr):
     return total_loss / len(movie_ids)
 
 
-def train_cell(backbone, tasks, train_ids, validation_ids, config, movies_per_epoch):
+class ValidationPredictions:
+    """Keep the two views of the same validation B rows for one diagnostic run."""
+
+    def __init__(self, tasks, random_cold):
+        self.tasks = tasks
+        rows = torch.cat([task.query_features for task in tasks])
+        self.movie_ids = rows[:, MOVIE_INDEX].numpy()
+        self.user_ids = rows[:, USER_INDEX].numpy()
+        self.labels = torch.cat([task.query_labels for task in tasks]).numpy()
+        self.random_cold = random_cold
+        self.steps = []
+        self.cold = []
+        self.adapted = []
+
+    def record(self, step, backbone, generator, inner_lr):
+        cold, adapted = score_validation_queries(backbone, generator, self.tasks, inner_lr)
+        if not torch.isfinite(cold).all():
+            raise ValueError(f"non-finite cold validation logits at step {step}")
+        self.steps.append(step)
+        self.cold.append(cold.flatten().numpy())
+        self.adapted.append(adapted.flatten().numpy())
+        return compute_metrics(self.labels, self.adapted[-1], self.user_ids)["logloss"]
+
+    def verify_and_save(self, path, backbone, generator, inner_lr, selected_step):
+        cold, adapted = score_validation_queries(backbone, generator, self.tasks, inner_lr)
+        index = self.steps.index(selected_step)
+        if (not np.array_equal(cold.flatten().numpy(), self.cold[index])
+                or not np.array_equal(adapted.flatten().numpy(), self.adapted[index])):
+            raise RuntimeError("reloaded weights did not reproduce both validation predictions")
+        np.savez(path, steps=self.steps, movie_ids=self.movie_ids, user_ids=self.user_ids,
+                 labels=self.labels, random_cold=self.random_cold, cold=self.cold, adapted=self.adapted)
+
+
+@torch.no_grad()
+def random_validation_logits(backbone, tasks, seed):
+    """Use the same ordered movie list and frozen backbone for both training sizes."""
+    vectors = random_movie_vectors(backbone.embedding, len(tasks), seed)
+    features = torch.stack([task.query_features for task in tasks])
+    return score_interactions(backbone, features, vectors).flatten().numpy()
+
+
+def train_cell(backbone, tasks, train_ids, validation_ids, config, movies_per_epoch, trace=None):
     method, seed = config["method"], config["seed"]
     torch.manual_seed(seed)
     generator = MetaGenerator(backbone.embedding.embedding_dim, method)
@@ -89,10 +133,11 @@ def train_cell(backbone, tasks, train_ids, validation_ids, config, movies_per_ep
                         "initial_grad_norm": grad_norm, "mean_adaptation_l2": adaptation})
         optimizer.step()
         if step in config["checkpoints"]:
-            train_loss, validation_loss = [
-                evaluate(backbone, generator, tasks, ids, batch_size, inner_lr)
-                for ids in (train_ids, validation_ids)
-            ]
+            train_loss = evaluate(backbone, generator, tasks, train_ids, batch_size, inner_lr)
+            if trace is None:
+                validation_loss = evaluate(backbone, generator, tasks, validation_ids, batch_size, inner_lr)
+            else:
+                validation_loss = trace.record(step, backbone, generator, inner_lr)
             if not all(map(math.isfinite, (train_loss, validation_loss))):
                 raise ValueError(f"non-finite checkpoint loss at step {step}")
             checkpoints.append({"step": step, "train_query_logloss": train_loss,
@@ -121,20 +166,29 @@ def publish(staged, destination):
             raise
     # The implementation commit can differ on a documentation-only rerun. Preserve
     # the original provenance only when the settings, evidence and weights agree.
-    files = ("config.yaml", "movies.json", "weights.pt", "metrics.json")
-    if all((destination / name).is_file() for name in files):
+    files = {path.name for path in staged.iterdir()}
+    if (destination.is_dir() and {path.name for path in destination.iterdir()} == files
+            and all((destination / name).is_file() for name in files)):
         old = json.loads((destination / "metrics.json").read_text())
         current = json.loads((staged / "metrics.json").read_text())
         old.pop("git_commit", None)
         current.pop("git_commit", None)
         if old == current and all((destination / n).read_bytes() == (staged / n).read_bytes()
-                                  for n in files[:3]):
+                                  for n in files - {"metrics.json"}):
             return
     raise FileExistsError(f"existing run has different results or configuration: {destination}")
 
 
 def run(config_path, run_root, *, smoke=False):
     config = yaml.safe_load(Path(config_path).read_text())
+    experiment_id = config.get("experiment_id", "0.2")
+    if experiment_id not in ("0.2", "0.2.1"):
+        raise ValueError(f"unknown meta-training experiment: {experiment_id}")
+    size_diagnostic = experiment_id == "0.2.1"
+    if size_diagnostic:
+        smoke = smoke or config.get("smoke", False)
+        if type(smoke) is not bool:
+            raise ValueError("smoke must be a boolean")
     batch_size = config["batch_size"]
     if type(batch_size) is not int or batch_size <= 0:
         raise ValueError("batch_size must be a positive integer")
@@ -153,7 +207,14 @@ def run(config_path, run_root, *, smoke=False):
     torch.use_deterministic_algorithms(True)
     backbone, evidence = load_backbone(base_run, holdout_path)
     tasks = load_meta_tasks(config["data_root"], holdout_path)
-    train, validation = make_meta_split(tasks, config["split_seed"])
+    if size_diagnostic:
+        train, validation = make_extended_meta_split(json.loads(holdout_path.read_bytes()), config["split_seed"])
+        movies_per_block = config["movies_per_block"]
+        if movies_per_block != 85 or type(movies_per_block) is not int or batch_size != 4:
+            raise ValueError("the size diagnostic requires 85 movie tasks per block in batches of 4")
+    else:
+        train, validation = make_meta_split(tasks, config["split_seed"])
+        movies_per_block = len(train)
     groups = config["groups"]
     if not groups or any(method not in ("attribute", "shared") or not sizes
                          for method, sizes in groups.items()):
@@ -161,6 +222,8 @@ def run(config_path, run_root, *, smoke=False):
     for sizes in groups.values():
         if any(type(n) is not int or not batch_size <= n <= len(train) for n in sizes):
             raise ValueError("each movie count must fit a batch and the training split")
+    if size_diagnostic and (set(groups) != {"attribute"} or not set(groups["attribute"]) <= {85, 191}):
+        raise ValueError("the size diagnostic requires the 85- or 191-movie attribute group")
     evidence["git_commit"] = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=PROJECT_ROOT, text=True
     ).strip()
@@ -169,13 +232,26 @@ def run(config_path, run_root, *, smoke=False):
     if smoke:
         cells = [("attribute", len(train), seeds[0])]
         common["checkpoints"] = [1, 3]
+        if size_diagnostic:
+            common["smoke"] = True
+    if size_diagnostic:
+        validation_tasks = [tasks[mid] for mid in sorted(validation)]
+        random_by_seed = {seed: random_validation_logits(backbone, validation_tasks, seed)
+                          for seed in (seeds[:1] if smoke else seeds)}
     run_root = Path(run_root)
     run_root.mkdir(parents=True, exist_ok=True)
     for method, size, seed in cells:
-        run_id = "0.2-smoke" if smoke else f"0.2-{method}-n{size}-s{seed}"
+        run_id = f"{experiment_id}-smoke" if smoke else f"{experiment_id}-{method}-n{size}-s{seed}"
         settings = dict(common, method=method, train_movies=size, seed=seed)
         subset = train[:size]
-        weights, expected, metrics = train_cell(backbone, tasks, subset, validation, settings, len(train))
+        trace = ValidationPredictions(validation_tasks, random_by_seed[seed]) if size_diagnostic else None
+        weights, expected, metrics = train_cell(
+            backbone, tasks, subset, validation, settings, movies_per_block, trace
+        )
+        if size_diagnostic and not smoke:
+            observed = {movie for update in metrics["updates"] for movie in update["movies"]}
+            if observed != set(subset):
+                raise RuntimeError(f"{run_id}: training did not cover the entire movie list")
         with TemporaryDirectory(dir=run_root) as temporary:
             staged = Path(temporary) / run_id
             staged.mkdir()
@@ -187,6 +263,10 @@ def run(config_path, run_root, *, smoke=False):
                                  settings["inner_lr"], training=False).query_logits
             if not torch.isfinite(actual).all() or not torch.equal(expected, actual):
                 raise RuntimeError("reloading the selected weights did not reproduce query logits")
+            if trace is not None:
+                archive = staged / "validation.npz"
+                trace.verify_and_save(archive, reloaded_base, restored, settings["inner_lr"], metrics["selected_step"])
+                metrics["validation_sha256"] = sha256(archive)
             metrics.update(evidence, checkpoint_reload_verified=True)
             replay_config = dict(common, groups={method: [size]}, seeds=[seed])
             (staged / "config.yaml").write_text(yaml.safe_dump(replay_config, sort_keys=False))
