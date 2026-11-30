@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import subprocess
+from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -23,6 +24,10 @@ from coldstart.train.meta import query_loss, score_interactions, score_tasks, sc
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+SIZE_DIAGNOSTICS = {
+    "0.2.1": ("8:2", (85, 191)),
+    "0.2.2": ("7:3", (191, 296)),
+}
 
 
 def sha256(path):
@@ -55,6 +60,34 @@ def movie_batches(train_ids, seed, batch_size, movies_per_epoch, steps):
             step += 1
             if step == steps:
                 return
+
+
+def diagnostic_movie_batches(experiment_id, train_ids, seed, batch_size, movies_per_block, steps):
+    """Yield a prefix of the experiment's movie schedule, preserving every block's tail."""
+    if experiment_id in ("0.2", "0.2.1"):
+        yield from movie_batches(train_ids, seed, batch_size, movies_per_block, steps)
+        return
+    if experiment_id != "0.2.2":
+        raise ValueError(f"unknown meta-training experiment: {experiment_id}")
+    if batch_size != 4 or movies_per_block != 85 or not 1 <= steps <= 440:
+        raise ValueError("0.2.2 requires 85 movies per block, batches of 4 and at most 440 steps")
+    batches = list(movie_batches(train_ids, seed, batch_size, movies_per_block, 440))
+    counts = Counter(movie for batch in batches for movie in batch)
+    missing = [movie for movie in train_ids if movie not in counts]
+    # Only consume repeated slots, walking back from the last full batch.
+    positions = ((batch, i) for batch in reversed(batches) if len(batch) == batch_size
+                 for i in reversed(range(batch_size)))
+    for movie in missing:
+        for batch, i in positions:
+            previous = batch[i]
+            if counts[previous] > 1:
+                counts[previous] -= 1
+                batch[i] = movie
+                counts[movie] = 1
+                break
+        else:
+            raise ValueError("the movie schedule has too few repeated full-batch slots for coverage")
+    yield from batches[:steps]
 
 
 def evaluate(backbone, generator, tasks, movie_ids, batch_size, inner_lr):
@@ -117,7 +150,9 @@ def train_cell(backbone, tasks, train_ids, validation_ids, config, movies_per_ep
     steps = config["checkpoints"][-1]
     updates, checkpoints = [], []
     best_loss = math.inf
-    for step, movie_ids in enumerate(movie_batches(train_ids, seed, batch_size, movies_per_epoch, steps), 1):
+    batches = diagnostic_movie_batches(config.get("experiment_id", "0.2"), train_ids, seed,
+                                       batch_size, movies_per_epoch, steps)
+    for step, movie_ids in enumerate(batches, 1):
         batch = [tasks[mid] for mid in movie_ids]
         optimizer.zero_grad(set_to_none=True)
         scores = score_tasks(backbone, generator, batch, inner_lr, training=True)
@@ -182,9 +217,9 @@ def publish(staged, destination):
 def run(config_path, run_root, *, smoke=False):
     config = yaml.safe_load(Path(config_path).read_text())
     experiment_id = config.get("experiment_id", "0.2")
-    if experiment_id not in ("0.2", "0.2.1"):
+    size_diagnostic = experiment_id in SIZE_DIAGNOSTICS
+    if experiment_id != "0.2" and not size_diagnostic:
         raise ValueError(f"unknown meta-training experiment: {experiment_id}")
-    size_diagnostic = experiment_id == "0.2.1"
     if size_diagnostic:
         smoke = smoke or config.get("smoke", False)
         if type(smoke) is not bool:
@@ -203,12 +238,16 @@ def run(config_path, run_root, *, smoke=False):
     if not seeds or any(type(s) is not int or not 0 <= s < 2**32 for s in seeds):
         raise ValueError("expected at least one 32-bit training seed")
     holdout_path, base_run = Path(config["holdout_path"]), Path(config["base_run"])
+    holdout = json.loads(holdout_path.read_bytes())
+    required_ratio = SIZE_DIAGNOSTICS[experiment_id][0] if size_diagnostic else "9:1"
+    if not isinstance(holdout, dict) or holdout.get("ratio", "9:1") != required_ratio:
+        raise ValueError(f"{experiment_id} requires the {required_ratio} holdout")
     torch.set_num_threads(1)
     torch.use_deterministic_algorithms(True)
     backbone, evidence = load_backbone(base_run, holdout_path)
     tasks = load_meta_tasks(config["data_root"], holdout_path)
     if size_diagnostic:
-        train, validation = make_extended_meta_split(json.loads(holdout_path.read_bytes()), config["split_seed"])
+        train, validation = make_extended_meta_split(holdout, config["split_seed"])
         movies_per_block = config["movies_per_block"]
         if movies_per_block != 85 or type(movies_per_block) is not int or batch_size != 4:
             raise ValueError("the size diagnostic requires 85 movie tasks per block in batches of 4")
@@ -222,8 +261,10 @@ def run(config_path, run_root, *, smoke=False):
     for sizes in groups.values():
         if any(type(n) is not int or not batch_size <= n <= len(train) for n in sizes):
             raise ValueError("each movie count must fit a batch and the training split")
-    if size_diagnostic and (set(groups) != {"attribute"} or not set(groups["attribute"]) <= {85, 191}):
-        raise ValueError("the size diagnostic requires the 85- or 191-movie attribute group")
+    if size_diagnostic:
+        allowed_sizes = SIZE_DIAGNOSTICS[experiment_id][1]
+        if set(groups) != {"attribute"} or not set(groups["attribute"]).issubset(allowed_sizes):
+            raise ValueError(f"{experiment_id} requires attribute groups drawn from {allowed_sizes}")
     evidence["git_commit"] = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=PROJECT_ROOT, text=True
     ).strip()

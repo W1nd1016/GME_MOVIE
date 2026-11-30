@@ -362,7 +362,47 @@ def test_meta_size_budget_and_coverage():
                 assert len(set(observed[offset:offset + 85])) == 85
 
 
-def test_meta_size_cli_saves_validation_and_reloads_without_test_files(tmp_path):
+def test_73_movie_batches_cover_pool_at_fixed_budget():
+    from pathlib import Path
+
+    import yaml
+    from scripts.train_meta import diagnostic_movie_batches, movie_batches
+
+    configs = Path(__file__).resolve().parents[1] / "configs"
+    old_config = yaml.safe_load((configs / "meta_train_size.yaml").read_bytes())
+    config = yaml.safe_load((configs / "meta_train_size_73.yaml").read_bytes())
+    assert config == dict(old_config, experiment_id="0.2.2", groups={"attribute": [191, 296]},
+                          holdout_path="artifacts/holdouts/0.2.2/holdout.json", base_run="runs/0.2.2-base",
+                          reference_config="configs/meta_train_size.yaml")
+    for seed, misses in zip(config["seeds"], [1, 1, 2]):
+        for size in (191, 296):
+            ids = list(reversed(range(100, 100 + size)))
+            legacy = list(movie_batches(ids, seed, 4, 85, 440))
+            repaired = list(diagnostic_movie_batches("0.2.2", ids, seed, 4, 85, 440))
+            assert [len(batch) for batch in repaired] == ([4] * 21 + [1]) * 20
+            for offset in range(0, 440, 22):
+                block = [mid for batch in repaired[offset:offset + 22] for mid in batch]
+                assert len(block) == len(set(block)) == 85
+            assert {mid for batch in repaired for mid in batch} == set(ids)
+            assert repaired[:3] == list(diagnostic_movie_batches("0.2.2", ids, seed, 4, 85, 3))
+            assert repaired[:439] == list(diagnostic_movie_batches("0.2.2", ids, seed, 4, 85, 439))
+            if size == 191:
+                assert repaired == list(diagnostic_movie_batches("0.2.1", ids, seed, 4, 85, 440)) == legacy
+                continue
+            old_set = {mid for batch in legacy for mid in batch}
+            missing = [mid for mid in ids if mid not in old_set]
+            assert len(missing) == misses
+            # Scan the last four-movie batch backwards, filling the missing IDs in list order.
+            assert repaired[:438] == legacy[:438] and repaired[439] == legacy[439]
+            replacements = [new for new, old in zip(reversed(repaired[438]), reversed(legacy[438])) if new != old]
+            assert replacements == missing
+
+
+@pytest.mark.parametrize("ratio,config_name,experiment", [
+    ("8:2", "meta_train_size.yaml", "0.2.1"),
+    ("7:3", "meta_train_size_73.yaml", "0.2.2"),
+])
+def test_meta_size_cli_saves_validation_and_reloads_without_test_files(tmp_path, ratio, config_name, experiment):
     import hashlib
     import json
     from pathlib import Path
@@ -377,7 +417,7 @@ def test_meta_size_cli_saves_validation_and_reloads_without_test_files(tmp_path)
     root, path, _ = make_meta_source(tmp_path / "data", old_count=1058)
     old = json.loads(path.read_bytes())
     old_ids = old["base_movies"] + old["pseudo_movies"]
-    holdout = make_holdout(old_ids, old_ids + old["test_movies"], 42, ratio="8:2")
+    holdout = make_holdout(old_ids, old_ids + old["test_movies"], 42, ratio=ratio)
     path.write_text(json.dumps(holdout))
     base = tmp_path / "base"
     base.mkdir()
@@ -386,13 +426,13 @@ def test_meta_size_cli_saves_validation_and_reloads_without_test_files(tmp_path)
     (base / "metrics.json").write_text(json.dumps({"data_split": "base_train", "holdout_sha256": digest}))
     torch.manual_seed(7)
     torch.save(BaseDNN().state_dict(), base / "weights.pt")
-    config = yaml.safe_load((Path(__file__).resolve().parents[1] / "configs/meta_train_size.yaml").read_bytes())
+    config = yaml.safe_load((Path(__file__).resolve().parents[1] / "configs" / config_name).read_bytes())
     config.update(data_root=str(root), holdout_path=str(path), base_run=str(base), seeds=[123])
     config_path = tmp_path / "config.yaml"
     config_path.write_text(yaml.safe_dump(config))
     output = tmp_path / "runs"
     run(config_path, output, smoke=True)
-    directory = output / "0.2.1-smoke"
+    directory = output / f"{experiment}-smoke"
     assert not (root / "final_eval.npz").exists() and not list(root.glob("warm*.npz"))
     metrics = json.loads((directory / "metrics.json").read_bytes())
     assert metrics["checkpoint_reload_verified"] and metrics["movie_tasks"] == 12
@@ -416,6 +456,11 @@ def test_meta_size_cli_saves_validation_and_reloads_without_test_files(tmp_path)
     (directory / "validation.npz").write_bytes(b"damaged")
     with pytest.raises(FileExistsError):
         run(config_path, output, smoke=True)
+    wrong = tmp_path / "wrong.yaml"
+    other_experiment = "0.2.1" if experiment == "0.2.2" else "0.2.2"
+    wrong.write_text(yaml.safe_dump(dict(config, experiment_id=other_experiment)))
+    with pytest.raises(ValueError, match="holdout"):
+        run(wrong, output, smoke=True)
     (base / "holdout.json").write_text(json.dumps(old))
     with pytest.raises(ValueError, match="holdout"):
         run(config_path, output, smoke=True)

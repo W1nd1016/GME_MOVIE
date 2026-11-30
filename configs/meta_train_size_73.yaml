@@ -1,0 +1,14 @@
+experiment_id: "0.2.2"
+data_root: artifacts/movielens
+holdout_path: artifacts/holdouts/0.2.2/holdout.json
+base_run: runs/0.2.2-base
+reference_config: configs/meta_train_size.yaml
+split_seed: 2026
+seeds: [123, 456, 789]
+groups:
+  attribute: [191, 296]
+movies_per_block: 85
+batch_size: 4
+inner_lr: 0.1
+learning_rate: 0.001
+checkpoints: [22, 110, 220, 440]
