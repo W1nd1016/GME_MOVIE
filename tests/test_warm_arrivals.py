@@ -184,6 +184,27 @@ def test_arrivals_reject_invalid_sources(sources, tmp_path, problem):
     assert {p.name: p.read_bytes() for p in output.iterdir()} == snapshot
 
 
+def test_82_arrivals_match_original_batches(converted, tmp_path):
+    from scripts.prepare_warm_arrivals import prepare_warm_arrivals
+
+    digests = {}
+    for ratio in ("9:1", "8:2"):
+        output = tmp_path / ratio
+        prepare_holdout(converted, output / "holdout", 42, ratio=ratio)
+        holdout = output / "holdout" / "holdout.json"
+        prepare_warm_arrivals(converted, holdout, output / "arrivals")
+        manifest = json.loads((output / "arrivals" / "manifest.json").read_bytes())
+        digests[ratio] = hashlib.sha256(holdout.read_bytes()).hexdigest()
+        assert manifest["holdout_sha256"] == digests[ratio]
+
+    assert digests["9:1"] != digests["8:2"]
+    for split, _, _ in ROUNDS:
+        batch = f"{split}.npz"
+        original = tmp_path / "9:1" / "arrivals" / batch
+        migrated = tmp_path / "8:2" / "arrivals" / batch
+        assert migrated.read_bytes() == original.read_bytes(), batch
+
+
 def test_real_arrivals_are_disjoint_from_final_eval(converted, tmp_path):
     from scripts.prepare_warm_arrivals import prepare_warm_arrivals
 

@@ -1,0 +1,11 @@
+method: attribute
+data_root: artifacts/movielens
+arrivals_root: artifacts/arrivals/0.4.1
+holdout_ratio: "8:2"
+holdout_path: artifacts/holdouts/0.2.1/holdout.json
+base_run: runs/0.2.1-base
+meta_run_root: runs
+meta_run_prefix: 0.2.1-attribute-n191
+run_prefix: 0.4.1-attribute-n191
+seeds: [123, 456, 789]
+batch_size: 512

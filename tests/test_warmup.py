@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -328,6 +329,103 @@ def test_warmup_config_rejects_mismatched_arrival_holdout(tmp_path):
     with pytest.raises(ValueError, match="holdout"):
         run(path, output)
     assert not (output / "0.3-attribute-n85-s123").exists()
+
+
+@pytest.fixture(scope="module")
+def attribute_runs_82(tmp_path_factory):
+    from coldstart.data.splits import make_holdout
+    from scripts.train_meta import load_backbone, run
+    from test_meta_tasks import make_meta_source
+
+    root = tmp_path_factory.mktemp("attribute82")
+    data, holdout_path, _ = make_meta_source(root / "data", old_count=1058)
+    original = json.loads(holdout_path.read_bytes())
+    old = original["base_movies"] + original["pseudo_movies"]
+    holdout_path.write_text(json.dumps(make_holdout(old, old + original["test_movies"], 42, ratio="8:2")))
+    base = root / "base"
+    base.mkdir()
+    (base / "holdout.json").write_bytes(holdout_path.read_bytes())
+    digest = hashlib.sha256(holdout_path.read_bytes()).hexdigest()
+    (base / "metrics.json").write_text(json.dumps({"data_split": "base_train", "holdout_sha256": digest}))
+    defaults = Path(__file__).resolve().parents[1] / "configs/meta_train_size.yaml"
+    config = yaml.safe_load(defaults.read_bytes())
+    config.update(data_root=str(data), holdout_path=str(holdout_path), base_run=str(base),
+                  seeds=[123, 456], groups={"attribute": [191]})
+    config_path = root / "meta.yaml"
+    config_path.write_text(yaml.safe_dump(config))
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(7)
+        torch.save(BaseDNN().state_dict(), base / "weights.pt")
+        run(config_path, root)
+    backbone, evidence = load_backbone(base, holdout_path)
+    return root, backbone, evidence, holdout_path, data
+
+
+def test_replay_loads_82_attribute_checkpoint(attribute_runs_82):
+    from scripts.evaluate_warmup import load_generator
+
+    root, backbone, base_evidence, holdout, data = attribute_runs_82
+    source = root / "0.2.1-attribute-n191-s123"
+    generator, evidence = load_generator(source, 123, backbone, base_evidence, holdout, data)
+    metrics = json.loads((source / "metrics.json").read_bytes())
+    assert evidence["selected_step"] == metrics["selected_step"]
+    assert evidence["generator_sha256"] == hashlib.sha256((source / "weights.pt").read_bytes()).hexdigest()
+    assert evidence["validation_sha256"] == metrics["validation_sha256"]
+    assert all(not parameter.requires_grad for parameter in generator.parameters())
+
+
+@pytest.mark.parametrize("mismatch", [
+    "backbone_sha256", "holdout_sha256", "movies", "selected_step", "validation_sha256", "weights",
+    "cold", "adapted",
+])
+def test_82_replay_rejects_mismatched_generator(attribute_runs_82, tmp_path, mismatch):
+    from scripts.evaluate_warmup import load_generator
+
+    root, backbone, evidence, holdout, data = attribute_runs_82
+    source = tmp_path / "seed123"
+    shutil.copytree(root / "0.2.1-attribute-n191-s123", source)
+    if mismatch == "weights":
+        # Everything except the actual serialized model still points to seed 123.
+        shutil.copyfile(root / "0.2.1-attribute-n191-s456" / "weights.pt", source / "weights.pt")
+    elif mismatch == "movies":
+        path = source / "movies.json"
+        lists = json.loads(path.read_bytes())
+        lists["train"][0], lists["validation"][0] = lists["validation"][0], lists["train"][0]
+        path.write_text(json.dumps(lists))
+    else:
+        path = source / "metrics.json"
+        metrics = json.loads(path.read_bytes())
+        if mismatch in ("cold", "adapted"):
+            archive = source / "validation.npz"
+            with np.load(archive) as saved:
+                arrays = dict(saved)
+            index = arrays["steps"].tolist().index(metrics["selected_step"])
+            arrays[mismatch][index, 0] += 1
+            np.savez(archive, **arrays)
+            metrics["validation_sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+        else:
+            metrics[mismatch] = -1 if mismatch == "selected_step" else "0" * 64
+        path.write_text(json.dumps(metrics))
+    with pytest.raises(ValueError):
+        load_generator(source, 123, backbone, evidence, holdout, data)
+
+
+@pytest.mark.parametrize(("replay_config", "metrics_config", "prefix"), [
+    ("test_warmup_82", "metrics_attribute_82", "0.4.1-attribute-n191"),
+    ("warmup_random_82", "metrics_random_82", "0.4.1-random"),
+])
+def test_82_configs_connect_replay_to_report(replay_config, metrics_config, prefix):
+    configs = Path(__file__).resolve().parents[1] / "configs"
+    replay = yaml.safe_load((configs / f"{replay_config}.yaml").read_text())
+    report = yaml.safe_load((configs / f"{metrics_config}.yaml").read_text())
+    assert replay["base_run"] == "runs/0.2.1-base"
+    assert replay["holdout_path"] == "artifacts/holdouts/0.2.1/holdout.json"
+    assert replay["arrivals_root"] == "artifacts/arrivals/0.4.1"
+    assert replay["holdout_ratio"] == "8:2" and replay["run_prefix"] == prefix
+    assert replay["seeds"] == [123, 456, 789]
+    assert report["runs"] == [{"seed": seed, "run_dir": f"runs/{prefix}-s{seed}"} for seed in replay["seeds"]]
+    if replay_config == "test_warmup_82":
+        assert replay["meta_run_prefix"] == "0.2.1-attribute-n191"
 
 
 def test_random_replay_cli_writes_report_inputs(case, tmp_path):

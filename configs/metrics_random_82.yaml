@@ -1,0 +1,9 @@
+method: random
+data_root: artifacts/movielens
+runs:
+  - seed: 123
+    run_dir: runs/0.4.1-random-s123
+  - seed: 456
+    run_dir: runs/0.4.1-random-s456
+  - seed: 789
+    run_dir: runs/0.4.1-random-s789

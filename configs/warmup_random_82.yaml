@@ -1,0 +1,10 @@
+method: random
+data_root: artifacts/movielens
+arrivals_root: artifacts/arrivals/0.4.1
+holdout_ratio: "8:2"
+holdout_path: artifacts/holdouts/0.2.1/holdout.json
+base_run: runs/0.2.1-base
+run_prefix: 0.4.1-random
+seeds: [123, 456, 789]
+inner_lr: 0.1
+batch_size: 512

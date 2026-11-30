@@ -13,10 +13,11 @@ import numpy as np
 import torch
 import yaml
 
-from coldstart.data.meta_tasks import make_meta_split
+from coldstart.data.meta_tasks import load_meta_tasks, make_extended_meta_split, make_meta_split
 from coldstart.data.splits import WARM_ARRIVAL_ALGORITHM
 from coldstart.eval.warmup import RANDOM_INIT_STD, replay
 from coldstart.models.generators.attribute import MetaGenerator
+from coldstart.train.meta import score_validation_queries
 
 if __package__:
     from .train_meta import PROJECT_ROOT, load_backbone, sha256
@@ -38,15 +39,41 @@ def verify_arrivals(manifest_path, holdout_hash, movies):
         raise ValueError("arrival manifest must describe the verified three MovieLens rounds")
 
 
-def load_generator(meta_run, seed, backbone, base_evidence, pseudo_movies):
+def verify_validation_checkpoint(meta_run, metrics, cold, adapted):
+    """Compare the reloaded model with both saved views of validation B at the selected step."""
+    archive_path = meta_run / "validation.npz"
+    digest = sha256(archive_path)
+    if metrics.get("validation_sha256") != digest:
+        raise ValueError(f"{meta_run}: validation predictions differ from the training record")
+    steps = [entry["step"] for entry in metrics["checkpoints"]]
+    index = steps.index(metrics["selected_step"])
+    with np.load(archive_path, allow_pickle=False) as saved:
+        if (not np.array_equal(saved["steps"], steps)
+                or not np.array_equal(saved["cold"][index], cold.flatten().numpy())
+                or not np.array_equal(saved["adapted"][index], adapted.flatten().numpy())):
+            raise ValueError(f"{meta_run}: weights do not reproduce the selected validation checkpoint")
+    return digest
+
+
+def load_generator(meta_run, seed, backbone, base_evidence, holdout_path, data_root):
     config = yaml.safe_load((meta_run / "config.yaml").read_bytes())
     metrics = json.loads((meta_run / "metrics.json").read_bytes())
-    if (config["seeds"] != [seed] or config["groups"] != {"attribute": [85]}
+    holdout = json.loads(holdout_path.read_bytes())
+    ratio = holdout.get("ratio", "9:1")
+    if ratio == "8:2":
+        train, validation = make_extended_meta_split(holdout, config["split_seed"])
+        if (config.get("experiment_id") != "0.2.1" or config.get("smoke", False)
+                or metrics["steps"] != 440 or metrics["movie_tasks"] != 1700):
+            raise ValueError(f"{meta_run}: expected the full 0.2.1 meta-training run")
+    elif ratio == "9:1":
+        train, validation = make_meta_split(holdout["pseudo_movies"], config["split_seed"])
+    else:
+        raise ValueError(f"unsupported replay holdout: {ratio}")
+    if (config["seeds"] != [seed] or config["groups"] != {"attribute": [len(train)]}
             or metrics["method"] != "attribute" or metrics["seed"] != seed):
-        raise ValueError(f"{meta_run} must be the requested 85-movie attribute run")
+        raise ValueError(f"{meta_run} must be the requested {len(train)}-movie attribute run")
     if any(metrics.get(name) != value for name, value in base_evidence.items()):
         raise ValueError(f"{meta_run} was trained with a different backbone or holdout")
-    train, validation = make_meta_split(pseudo_movies, config["split_seed"])
     if json.loads((meta_run / "movies.json").read_bytes()) != {"train": train, "validation": validation}:
         raise ValueError(f"{meta_run} movie lists do not match the pseudo-movie split")
     best = min(metrics["checkpoints"], key=lambda entry: (entry["validation_query_logloss"], entry["step"]))
@@ -60,6 +87,11 @@ def load_generator(meta_run, seed, backbone, base_evidence, pseudo_movies):
     generator.load_state_dict(torch.load(weights, weights_only=True, map_location="cpu"))
     evidence = {"generator_sha256": sha256(weights), "meta_run": str(meta_run),
                 "meta_git_commit": metrics["git_commit"], "selected_step": best["step"], "inner_lr": inner_lr}
+    if ratio == "8:2":
+        tasks = load_meta_tasks(data_root, holdout_path)
+        ordered = [tasks[movie] for movie in sorted(validation)]
+        cold, adapted = score_validation_queries(backbone, generator, ordered, inner_lr)
+        evidence["validation_sha256"] = verify_validation_checkpoint(meta_run, metrics, cold, adapted)
     return generator.requires_grad_(False).eval(), evidence
 
 
@@ -122,6 +154,9 @@ def run(config_path, run_root, *, smoke=False):
     torch.use_deterministic_algorithms(True)
     backbone, base_evidence = load_backbone(Path(config["base_run"]), holdout_path)
     holdout = json.loads(holdout_path.read_bytes())
+    ratio = config.get("holdout_ratio", "9:1")
+    if ratio not in ("9:1", "8:2") or holdout.get("ratio", "9:1") != ratio:
+        raise ValueError("the replay ratio must match the backbone holdout")
     movies = holdout["test_movies"]
     manifest = arrivals_root / "manifest.json"
     verify_arrivals(manifest, base_evidence["holdout_sha256"], len(movies))
@@ -130,22 +165,29 @@ def run(config_path, run_root, *, smoke=False):
     run_root = Path(run_root)
     run_root.mkdir(parents=True, exist_ok=True)
     replay_seeds = seeds[:1] if smoke else seeds
+    legacy_prefix = "0.6.1-random" if method == "random" else "0.3-attribute-n85"
+    run_prefix = config.get("run_prefix", legacy_prefix)
+    if not isinstance(run_prefix, str) or not run_prefix or Path(run_prefix).name != run_prefix:
+        raise ValueError("run_prefix must be a nonempty directory name")
     for seed in replay_seeds:
+        run_id = f"{run_prefix}-s{seed}"
+        if smoke:
+            run_id = f"{run_prefix}-smoke"
+            if "run_prefix" not in config and method == "attribute":
+                run_id = "0.3-smoke"
         if method == "random":
             generator = None
-            run_id = "0.6.1-random-smoke" if smoke else f"0.6.1-random-s{seed}"
             model_evidence = {
                 "method": method, "inner_lr": config["inner_lr"], "seed_role": "initialization",
                 "initialization": {"distribution": "normal", "mean": 0.0, "std": RANDOM_INIT_STD},
                 "meta_training_steps": 0, "warm_steps_per_movie": len(COUNTS) - 1,
             }
         else:
-            suffix = f"attribute-n85-s{seed}"
-            meta_run = Path(config["meta_run_root"]) / f"0.2-{suffix}"
+            meta_prefix = config.get("meta_run_prefix", "0.2-attribute-n85")
+            meta_run = Path(config["meta_run_root"]) / f"{meta_prefix}-s{seed}"
             generator, model_evidence = load_generator(
-                meta_run, seed, backbone, base_evidence, holdout["pseudo_movies"]
+                meta_run, seed, backbone, base_evidence, holdout_path, data_root
             )
-            run_id = "0.3-smoke" if smoke else f"0.3-{suffix}"
         with TemporaryDirectory(dir=run_root) as temporary:
             staged = Path(temporary) / run_id
             staged.mkdir()
