@@ -2,7 +2,7 @@
 
 本文件描述新 PyTorch 代码的**结构**：模块分工、数据流、接口约定和不变量的测试归属。旧 TF1 代码见 [PROJECT_OVERVIEW.md](../PROJECT_OVERVIEW.md)，阶段与任务编号见 [ROADMAP.md](../ROADMAP.md)。
 
-0.1 和 0.4 提供转换后的数据、物品级留出清单和共用 CTR 底座。0.2 在伪新电影上用 support A 生成适配后的电影向量，交给冻结底座对 query B 评分。0.3 使用 0.5 准备的三轮反馈，在 1127 部测试电影各自获得 0、20、30、40 条交互时，对同一最终集评分。0.7 读取各训练种子保存的预测，按测点汇总 AUC、按用户 GAUC 和 logloss。
+0.1 和 0.4 提供转换后的数据、物品级留出清单和共用 CTR 底座。0.2 在伪新电影上用 support A 生成适配后的电影向量，交给冻结底座对 query B 评分。0.3 的属性方法和 0.6.1 的随机对照共用 0.5 准备的三轮反馈，在 1127 部测试电影各自获得 0、20、30、40 条交互时，对同一最终集评分。0.7 读取各种子保存的预测，按测点汇总 AUC、按用户 GAUC 和 logloss。
 
 ---
 
@@ -22,10 +22,10 @@
 | `src/coldstart/models/generators/attribute.py` | 用电影属性或共享参数生成冷初值，再以可见正反馈校准已适配的电影向量 | 0.2 | 已实现 |
 | `src/coldstart/train/meta.py` | 提供元训练和测试回放共用的逐片一步适配、正反馈均值。在元训练中以 A 适配和校准，对 B 评分并计算外层损失 | 0.2、0.3 | 已实现 |
 | `scripts/train_meta.py`、`configs/meta_training.yaml` | 运行元训练、验证和训练预算诊断，保存选中的生成器与校准层权重 | 0.2 | 已实现 |
-| `src/coldstart/eval/warmup.py` | 在每个测点形成测试电影向量，对完整最终集按源行序评分，随后开放下一轮反馈 | 0.3 | 已实现 |
-| `scripts/evaluate_warmup.py`、`configs/test_warmup.yaml` | 核对物品划分、批次清单和两份模型权重的来源，保存各训练种子的四测点 logits | 0.3 | 已实现 |
+| `src/coldstart/eval/warmup.py` | 从属性初值或随机初值出发，逐片适配并在完整最终集按源行序评分，随后开放下一轮反馈 | 0.3、0.6.1 | 已实现 |
+| `scripts/evaluate_warmup.py`、`configs/test_warmup.yaml`、`configs/warmup_random.yaml` | 核对底座与划分，按方法加载属性组权重或按种子初始化电影向量，保存四测点 logits | 0.3、0.6.1 | 已实现 |
 | `src/coldstart/eval/metrics.py` | 用按行对齐的标签、logits 和用户 ID 计算单个测点的指标及用户覆盖数 | 0.7 | 已实现 |
-| `scripts/report_metrics.py`、`configs/metrics_attribute.yaml` | 核对回放来源与预测行序，按测点汇总一个方法在多个训练种子下的结果 | 0.7 | 已实现 |
+| `scripts/report_metrics.py`、`configs/metrics_attribute.yaml`、`configs/metrics_random.yaml` | 核对回放来源与预测行序，按测点汇总一个方法在多个种子下的结果 | 0.7、0.6.1 | 已实现 |
 | `src/coldstart/models/generators/` | 扩充 GME-P/G/A、MWUF 和 CVAR 的冷启动模块 | 0.6.2–0.6.4 | 规划 |
 | `src/coldstart/semantic_id/` | 冻结内容编码、RQ-VAE 训练与语义 ID 分配 | 阶段 1 | 规划 |
 | `src/coldstart/models/calibration.py` | warm-up 校准：早期用户聚合 + scaling / shifting | 阶段 2 | 规划 |
@@ -51,8 +51,10 @@ warm_a/b + holdout.json 中的 test_movies
 
 测试电影属性 + 0.2 属性生成器 ─▶ 冷初值
   └─ warm_1 → warm_2 → warm_3，每轮新增反馈更新适配向量，累计正反馈校准本轮评分向量
+测试电影清单 + 初始化种子 ─▶ 每片一个随机冷初值
+  └─ warm_1 → warm_2 → warm_3，每轮新增反馈更新适配向量，直接用于本轮评分
 冷初值及三轮评分向量 + final_eval 的交互特征 + 0.4 冻结底座
-  └─ evaluate_warmup.py ─▶ runs/0.3-attribute-n85-s<种子>/logits.npz
+  └─ evaluate_warmup.py ─▶ runs/0.3-attribute-n85-s<种子>/ 或 runs/0.6.1-random-s<种子>/ 下的 logits.npz
 各种子的四测点 logits、回放记录 + 同源最终集的标签与用户 ID
   └─ report_metrics.py ─▶ runs/<报告ID>/metrics.json ─▶ 0.6 基线对比（规划）
 ```
@@ -149,13 +151,13 @@ warm_a/b + holdout.json 中的 test_movies
 
 ### 3.7 测试电影的四测点回放
 
-`replay(backbone, generator, test_movies, data_root, arrivals_root, inner_lr, *, batch_size=512)` 接收冻结的底座、属性生成器及 0.4 清单中的测试电影 ID。cold 时只将物品表的年份、片名、类型交给生成器，历史为空。每完成一次完整最终集评分就产出一个 `ReplayPoint`，调用者继续迭代时才打开下一轮新增反馈。[回放接口](../src/coldstart/eval/warmup.py)
+`replay(backbone, generator, test_movies, data_root, arrivals_root, inner_lr, *, batch_size=512, random_seed=None)` 在 0.4 冻结底座上为清单中的测试电影评分。传入冻结的属性生成器时，用物品表的年份、片名、类型生成冷初值。传入 `generator=None` 和 32 位无符号整数 `random_seed` 时，按清单中电影 ID 的升序从均值 0、标准差 0.01 的正态分布各抽一个向量，抽样使用专属的 CPU 随机数生成器。两种方法 cold 的历史都为空。每完成一次完整最终集评分就产出一个 `ReplayPoint`，调用者继续迭代时才打开下一轮新增反馈。[回放接口](../src/coldstart/eval/warmup.py)
 
 | `ReplayPoint` 字段 | 顺序、形状与用途 |
 |---|---|
 | `count` | 每部电影累计开放的交互数，依次为 0、20、30、40。 |
-| `adapted` | 按测试电影 ID 升序排列，形状为 `[电影数, embedding_dim]`。cold 时为属性初值，随后是用当轮新增全部正负反馈进行一次逐片梯度更新所得的向量。下一轮从该向量继续。 |
-| `history_means`、`scoring_vectors` | 均与 `adapted` 同形、同行。前者是该片累计已开放的正反馈用户向量均值，空历史取零。后者是 `adapted` 加上该均值的一次线性校准，作为当前测点的外部电影槽。 |
+| `adapted` | 按测试电影 ID 升序排列，形状为 `[电影数, embedding_dim]`。cold 时为该方法的初值，随后是用当轮新增全部正负反馈进行一次逐片梯度更新所得的向量。下一轮从该向量继续。 |
+| `history_means`、`scoring_vectors` | 均与 `adapted` 同形、同行。前者取该片累计已开放的正反馈用户向量均值，空历史取零。后者用于本测点评分。随机组直接取 `adapted`，属性组再加上历史均值的线性投影。 |
 | `logits` | 形状为 `[最终集交互数]`。按 `final_eval` 的原始行序用交互特征和本轮评分向量计算，保留尾批。 |
 
 0.2 与 0.3 共用 `adapt_one_step` 和 `positive_user_mean`。前者用每部电影本批交互的平均 BCE 算一步梯度，后者接收单片已开放的交互。0.3 的三轮梯度分别使用 20、10、10 条新增反馈，每轮历史则覆盖累计 20、30、40 条。步长沿用已选元训练配置中的 0.1。各片状态保存在本次回放的临时张量中，底座共享表、MLP、属性生成器及校准层全程冻结。[共用适配接口](../src/coldstart/train/meta.py) · [决策依据](DECISIONS.md#03-测试电影的纯冷输入与逐轮更新)
@@ -163,6 +165,8 @@ warm_a/b + holdout.json 中的 test_movies
 `scripts/evaluate_warmup.py --config configs/test_warmup.yaml --run-root runs` 运行正式回放。`data_root`、`arrivals_root`、`holdout_path`、`base_run`、`meta_run_root` 指向转换数据、三轮反馈、划分清单、底座和元训练运行根目录。`seeds` 指定要重载的 85 部电影属性组权重，`batch_size` 控制最终集评分批量。加 `--smoke` 时用首个种子回放全部测点，输出到 `0.3-smoke/`。[配置](../configs/test_warmup.yaml) · [运行入口](../scripts/evaluate_warmup.py)
 
 正式运行按种子输出到 `runs/0.3-attribute-n85-s<种子>/`。其中 `config.yaml` 可复跑本次配置。`logits.npz` 的 `counts` 标记四个测点，`logits` 形状为 `[4, 123787]`，各行使用同一最终集行序。`metrics.json` 记录代码提交、种子、所选元训练步数、底座及生成器权重摘要、划分及批次清单摘要，以及逐点电影数、交互数、有限性和 logits 摘要。`final_eval_sha256` 标识整份最终集 NPZ。[实验登记表](EXPERIMENTS.md)
+
+同一 CLI 读取 `configs/warmup_random.yaml` 时，`method: random` 选择随机对照，`seeds` 控制各次回放的电影初值，`inner_lr: 0.1` 指定逐轮适配步长。初始化只需底座和测试电影清单。正式运行写入 `runs/0.6.1-random-s<种子>/`，冒烟写入 `runs/0.6.1-random-smoke/`。预测文件使用上述四测点格式。记录以 `seed_role`、`initialization`、`meta_training_steps`、`warm_steps_per_movie` 说明种子用途、抽样分布和更新预算。指标入口按 `configs/metrics_random.yaml` 读取三个正式回放目录。[随机回放配置](../configs/warmup_random.yaml) · [随机指标配置](../configs/metrics_random.yaml)
 
 ### 3.8 四测点指标报告
 
@@ -195,9 +199,10 @@ warm_a/b + holdout.json 中的 test_movies
 | B 标签无法改变本次评分的电影表示或 logits，校准只聚合本片 A 正反馈（§6.4） | `test_visible_hist_uses_only_open_positive_users`、`test_query_labels_cannot_change_current_scores` | 已实现（0.2） |
 | B 损失可跨一步适配更新生成器，冻结底座保留原权重。元验证不更新共享参数，最终集独立于元训练（§6.5） | `test_query_gradient_updates_generator_only_with_frozen_backbone`、`test_meta_validation_is_read_only`、`test_meta_training_uses_only_pseudo_feedback` | 已实现（0.2） |
 | 各电影规模按同一预算训练，选中权重与底座可重载复现预测 | `test_meta_diagnostic_budget_and_reload`、`test_meta_training_uses_only_pseudo_feedback` | 已实现（0.2） |
-| 纯冷电影向量只依赖上架属性，反馈文件尚未开放时即可评分（§6.3–4） | `test_cold_uses_only_item_attributes` | 已实现（0.3） |
+| 属性组的纯冷电影向量只依赖上架属性，反馈文件尚未开放时即可评分（§6.3–4） | `test_cold_uses_only_item_attributes` | 已实现（0.3） |
 | 适配状态逐轮接续，评分向量只加一次累计历史校准。单轮适配与 0.2 一致，底座与生成器全程冻结（§6.4） | `test_warm_round_carries_uncalibrated_vector`、`test_warmup_preserves_model_weights` | 已实现（0.3） |
-| 仅在前一点评分后开放新批次。翻转未来反馈或最终标签时，对应测点的电影向量、历史和预测逐值相同（§6.2、§6.4–5） | `test_replay_reads_arrivals_in_order`、`test_future_feedback_cannot_change_prior_scores`、`test_final_labels_cannot_change_any_scores` | 已实现（0.3） |
+| 两种方法均在前一点评分后开放新批次。翻转未来反馈或最终标签时，对应测点的电影向量、历史和预测逐值相同（§6.2、§6.4–5） | `test_replay_reads_arrivals_in_order`、`test_future_feedback_cannot_change_prior_scores`、`test_final_labels_cannot_change_any_scores` | 已实现（0.3、0.6.1） |
+| 每部电影的随机初值可复现，三轮评分使用当轮新增反馈适配后的向量，底座冻结，回放产物可直接计分 | `test_random_init_is_seeded_per_replay`、`test_random_warmup_matches_per_movie_gradient`、`test_random_replay_cli_writes_report_inputs` | 已实现（0.6.1） |
 | 保存的预测保留测点和最终集行序，批次清单的物品划分必须与底座一致（§6.3、§6.5） | `test_saved_logits_keep_stage_and_row_order`、`test_warmup_config_rejects_mismatched_arrival_holdout` | 已实现（0.3） |
 | 指标与手算结果一致，覆盖同分、单类用户、无定义指标和极端 logit（§6.6） | `test_metrics_match_hand_calculated_example`、`test_metrics_handle_ties_and_undefined_groups`、`test_logloss_is_stable_for_extreme_logits` | 已实现（0.7） |
 | 预测与同源最终集按原行序、原测点配对，各种子共用底座、物品划分和反馈批次（§6.5–6） | `test_report_preserves_final_row_and_point_order`、`test_report_rejects_mismatched_evidence` | 已实现（0.7） |
