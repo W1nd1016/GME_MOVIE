@@ -223,3 +223,36 @@ def test_82_holdout_rejects_changed_format_or_membership(tmp_path):
             MovieLensDataset(root, "base_train", "base_train", holdout_path=path)
     with pytest.raises(ValueError, match="ratio"):
         prepare_holdout(root, output, 42, ratio="1:1")
+
+
+def test_nested_73_holdout_preserves_82_movies(converted, tmp_path):
+    from coldstart.data.meta_tasks import make_extended_meta_split
+    from scripts.prepare_holdout import prepare_holdout
+
+    prior_dir, new_dir = tmp_path / "82", tmp_path / "73"
+    prior = prepare_holdout(converted, prior_dir, 42, ratio="8:2")
+    assert hashlib.sha256((prior_dir / "holdout.json").read_bytes()).hexdigest() == (
+        "120abcc4d4f203694b74eeabf5265d674821d26ce47f6d49d43f48b8bfc7d656"
+    )
+    record = prepare_holdout(converted, new_dir, 42, ratio="7:3")
+    base, pseudo, test = [set(record[name]) for name in ("base_movies", "pseudo_movies", "test_movies")]
+    assert record["version"] == 2 and record["ratio"] == "7:3"
+    assert (len(base), len(pseudo), len(test), len(base | pseudo | test)) == (741, 317, 1127, 2185)
+    assert base < set(prior["base_movies"]) and set(prior["pseudo_movies"]) < pseudo
+    assert record["test_movies"] == prior["test_movies"]
+    prior_train, val = make_extended_meta_split(prior)
+    train, new_val = make_extended_meta_split(record)
+    assert train[:191] == prior_train and new_val == val
+    for (split, purpose, _, group), rows in zip(VIEWS, (531175, 6340, 6340)):
+        view = MovieLensDataset(converted, split, purpose, holdout_path=new_dir / "holdout.json")
+        assert len(view) == rows
+        ids = view.features[:, MOVIE_INDEX].numpy()
+        assert np.unique(ids).tolist() == record[group]
+        if group == "pseudo_movies":
+            assert np.isin(ids, train).sum() == 5920 and np.isin(ids, prior_train).sum() == 3820
+            before = MovieLensDataset(converted, split, purpose, holdout_path=prior_dir / "holdout.json")
+            was_val = np.isin(before.features[:, MOVIE_INDEX].numpy(), val)
+            is_val = np.isin(ids, val)
+            assert is_val.sum() == 420
+            np.testing.assert_array_equal(view.features[is_val], before.features[was_val])
+            np.testing.assert_array_equal(view.labels[is_val], before.labels[was_val])

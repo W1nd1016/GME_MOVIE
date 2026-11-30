@@ -10,7 +10,7 @@ import numpy as np
 
 from coldstart.data.movielens import MovieLensDataset, load_items
 from coldstart.data.schema import MOVIE_INDEX, Purpose, Split
-from coldstart.data.splits import make_holdout, neighbor_coverage
+from coldstart.data.splits import HOLDOUT_PSEUDO_TENTHS, make_holdout, neighbor_coverage
 
 
 def _source_movies(root, split):
@@ -58,7 +58,7 @@ if __name__ == "__main__":
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--split-seed", type=int, required=True)
-    parser.add_argument("--ratio", choices=("9:1", "8:2"), default="9:1")
+    parser.add_argument("--ratio", choices=HOLDOUT_PSEUDO_TENTHS, default="9:1")
     args = parser.parse_args()
     split = prepare_holdout(args.root, args.output, args.split_seed, ratio=args.ratio)
     for name in ("base_movies", "pseudo_movies", "test_movies"):

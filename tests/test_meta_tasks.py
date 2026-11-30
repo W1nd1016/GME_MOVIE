@@ -138,3 +138,21 @@ def test_extended_meta_split_keeps_original_movies():
                     make_holdout(old[:100], items, 42, ratio="8:2")):
         with pytest.raises(ValueError):
             make_extended_meta_split(invalid)
+
+
+def test_73_meta_split_extends_original_191():
+    from coldstart.data.meta_tasks import make_extended_meta_split
+
+    old, items = np.arange(200, 1258), np.arange(200, 1260)
+    prior = make_holdout(old, items, 42, ratio="8:2")
+    record = make_holdout(old, items, 42, ratio="7:3")
+    original_train, original_val = make_extended_meta_split(prior)
+    train, val = make_extended_meta_split(record)
+    assert len(train) == 296 and train[:191] == original_train
+    assert val == original_val and len(val) == 21 and set(train).isdisjoint(val)
+    assert train[191:] == sorted(set(record["pseudo_movies"]) - set(prior["pseudo_movies"]))
+    assert set(train + val) == set(record["pseudo_movies"])
+    for corrupted in (dict(record, ratio="8:2"), dict(record, split_seed=43),
+                      dict(record, base_movies=record["base_movies"][::-1])):
+        with pytest.raises(ValueError):
+            make_extended_meta_split(corrupted)

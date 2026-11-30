@@ -9,6 +9,7 @@ from .schema import NEIGHBOR_COUNT, VOCAB_SIZE
 
 
 WARM_ARRIVAL_ALGORITHM = "gme-warm-v1"
+HOLDOUT_PSEUDO_TENTHS = {"9:1": 1, "8:2": 2, "7:3": 3}
 
 
 def _movie_ids(values):
@@ -22,8 +23,8 @@ def _movie_ids(values):
 
 def make_holdout(old_ids, item_ids, split_seed, *, ratio="9:1"):
     """Keep a fixed permutation of old movies; its prefix is the pseudo group."""
-    if ratio not in ("9:1", "8:2"):
-        raise ValueError("holdout ratio must be 9:1 or 8:2")
+    if not isinstance(ratio, str) or ratio not in HOLDOUT_PSEUDO_TENTHS:
+        raise ValueError("holdout ratio must be 9:1, 8:2 or 7:3")
     if type(split_seed) is not int or not 0 <= split_seed < 2**32:
         raise ValueError("holdout split_seed must be an integer in [0, 2**32)")
     old = _movie_ids(old_ids)
@@ -36,7 +37,7 @@ def make_holdout(old_ids, item_ids, split_seed, *, ratio="9:1"):
 
     rng = np.random.Generator(np.random.PCG64(split_seed))
     shuffled = rng.permutation(old)
-    pseudo_tenths = 1 if ratio == "9:1" else 2
+    pseudo_tenths = HOLDOUT_PSEUDO_TENTHS[ratio]
     pseudo_count = max(1, (old.size * pseudo_tenths + 5) // 10)
     record = {
         "version": 1 if ratio == "9:1" else 2,
@@ -46,7 +47,7 @@ def make_holdout(old_ids, item_ids, split_seed, *, ratio="9:1"):
         "pseudo_movies": np.sort(shuffled[:pseudo_count]).tolist(),
         "test_movies": test.tolist(),
     }
-    if ratio == "8:2":
+    if ratio != "9:1":
         record["ratio"] = ratio
     return record
 

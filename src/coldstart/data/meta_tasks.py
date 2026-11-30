@@ -72,15 +72,21 @@ def make_meta_split(movie_ids, split_seed=2026) -> tuple[list[int], list[int]]:
 
 
 def make_extended_meta_split(holdout, split_seed=2026) -> tuple[list[int], list[int]]:
-    """Extend the original 85 training IDs while preserving their 21 validation peers."""
-    if (holdout.get("ratio") != "8:2" or holdout.get("version") != 2
+    """Append each newly held-out group in ID order and preserve the validation set."""
+    ratio = holdout.get("ratio")
+    if (ratio not in ("8:2", "7:3") or holdout.get("version") != 2
             or holdout.get("split_seed") != 42 or split_seed != 2026):
-        raise ValueError("meta size diagnostic requires the 8:2 holdout and split seeds 42/2026")
+        raise ValueError("meta size diagnostic requires an 8:2 or 7:3 holdout and split seeds 42/2026")
     old = holdout["base_movies"] + holdout["pseudo_movies"]
     items = old + holdout["test_movies"]
-    if len(old) != 1058 or holdout != make_holdout(old, items, 42, ratio="8:2"):
-        raise ValueError("meta size diagnostic requires the verified 8:2 split of 1058 old movies")
+    if len(old) != 1058 or holdout != make_holdout(old, items, 42, ratio=ratio):
+        raise ValueError(f"meta size diagnostic requires the verified {ratio} split of 1058 old movies")
     original = make_holdout(old, items, 42)["pseudo_movies"]
     train, validation = make_meta_split(original, split_seed)
-    added = sorted(set(holdout["pseudo_movies"]).difference(original))
-    return train + added, validation
+    previous = set(original)
+    if ratio == "7:3":
+        intermediate = set(make_holdout(old, items, 42, ratio="8:2")["pseudo_movies"])
+        train.extend(sorted(intermediate - previous))
+        previous = intermediate
+    train.extend(sorted(set(holdout["pseudo_movies"]) - previous))
+    return train, validation
